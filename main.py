@@ -355,45 +355,51 @@ async def get_gemini_answer(prompt: str) -> str:
         return "Не удалось связаться с ИИ. Попробуй позже."
 
 
-async def send_media(bot: Bot, message: Message, kind: str, name: str = ""):
+async def send_media(
+    bot: Bot,
+    message: Message,
+    kind: str,
+    name: str = "",
+    allow_reward: bool = False,
+):
     if name:
         item = db_fetchone(
             "SELECT * FROM media WHERE kind=? AND lower(name)=lower(?)",
             (kind, name),
         )
     else:
-        order_sql = "RANDOM()"
         item = db_fetchone(
-            f"SELECT * FROM media WHERE kind=? ORDER BY {order_sql} LIMIT 1",
+            "SELECT * FROM media WHERE kind=? ORDER BY RANDOM() LIMIT 1",
             (kind,),
         )
     if not item:
         await message.answer("Пока таких материалов нет в библиотеке.")
         return
     if kind == "art":
-        claimed = db_fetchone(
-            "SELECT 1 FROM media_claims WHERE user_id=? AND media_id=?",
-            (message.from_user.id, item["id"]),
-        )
         reward_text = ""
-        if not claimed:
-            ensure_user(message.from_user.id, message.from_user.username or "")
-            if USE_POSTGRES:
-                db_execute(
-                    "INSERT INTO media_claims(user_id,media_id) VALUES(?,?) ON CONFLICT DO NOTHING",
-                    (message.from_user.id, item["id"]),
-                )
-            else:
-                db_execute(
-                    "INSERT OR IGNORE INTO media_claims(user_id,media_id) VALUES(?,?)",
-                    (message.from_user.id, item["id"]),
-                )
-            db_execute(
-                "UPDATE users SET coins=coins+? WHERE user_id=?",
-                (item["reward"], message.from_user.id),
+        if allow_reward and message.from_user:
+            claimed = db_fetchone(
+                "SELECT 1 FROM media_claims WHERE user_id=? AND media_id=?",
+                (message.from_user.id, item["id"]),
             )
-            db_commit()
-            reward_text = f"\n🎁 Награда: +{item['reward']} зундамонет"
+            if not claimed:
+                ensure_user(message.from_user.id, message.from_user.username or "")
+                if USE_POSTGRES:
+                    db_execute(
+                        "INSERT INTO media_claims(user_id,media_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                        (message.from_user.id, item["id"]),
+                    )
+                else:
+                    db_execute(
+                        "INSERT OR IGNORE INTO media_claims(user_id,media_id) VALUES(?,?)",
+                        (message.from_user.id, item["id"]),
+                    )
+                db_execute(
+                    "UPDATE users SET coins=coins+? WHERE user_id=?",
+                    (item["reward"], message.from_user.id),
+                )
+                db_commit()
+                reward_text = f"\n🎁 Награда: +{item['reward']} зундамонет"
         caption = f"🎨 {item['name']}\nРедкость: {item['rarity']}{reward_text}"
         await message.answer_photo(item["file_id"], caption=caption)
     else:
@@ -419,14 +425,15 @@ async def handle_message(message: Message, bot: Bot):
             "зунда работа — заработать монеты\n"
             "зунда дейли — ежедневная награда\n"
             "зунда топ — рейтинг богачей\n"
-            "зунда арт [название] — получить арт\n"
+            "зунда арт — случайный арт (с наградой за редкость)\n"
+            "зунда арт [название] — получить арт без награды\n"
             "зунда песня [название] — получить песню\n"
             "зунда стикеры — список стикеров\n"
             "зунда [название стикера] — отправить стикер\n"
             "зунда ии [вопрос] — поговорить с ИИ\n"
             "зунда монетка — орёл или решка\n"
             "зунда реп [ответ на сообщение] — репутация\n"
-            "зунда добавить арт НАЗВАНИЕ — добавить арт (админ)\n"
+            "зунда добавить арт [редкость] НАЗВАНИЕ — добавить арт (админ)\n"
             "зунда добавить песню НАЗВАНИЕ — добавить песню (админ)\n"
             "зунда редкость НАЗВАНИЕ РЕДКОСТЬ — установить редкость (админ)\n"
             "зунда удалить арт НАЗВАНИЕ — удалить арт (админ)\n"
@@ -499,11 +506,11 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     if action in ("арт", "арты"):
-        await send_media(bot, message, "art", arg)
+        await send_media(bot, message, "art", arg, allow_reward=not bool(arg))
         return
 
     if action in ("песня", "музыка"):
-        await send_media(bot, message, "song", arg)
+        await send_media(bot, message, "song", arg, allow_reward=False)
         return
 
     if action == "стикеры":
@@ -543,12 +550,26 @@ async def handle_message(message: Message, bot: Bot):
         if not is_admin(user_id):
             await message.answer("Добавлять арты и песенки могут только администраторы.")
             return
-        parts = arg.split(maxsplit=1)
+        parts = arg.split(maxsplit=2)
         if len(parts) < 2 or parts[0].lower() not in ("арт", "песню"):
-            await message.answer("Формат: зунда добавить арт НАЗВАНИЕ или зунда добавить песню НАЗВАНИЕ. Ответь командой на фото/аудио.")
+            await message.answer(
+                "Формат: зунда добавить арт [редкость] НАЗВАНИЕ или "
+                "зунда добавить песню НАЗВАНИЕ. Ответь командой на фото/аудио."
+            )
             return
         kind = "art" if parts[0].lower() == "арт" else "song"
-        name = parts[1].strip()
+        rarity = "Обычный"
+        reward = 5
+        if kind == "art" and len(parts) == 3 and parts[1].lower() in RARITIES:
+            rarity_key = parts[1].lower()
+            rarity = RARITY_CANONICAL[rarity_key]
+            reward = RARITIES[rarity_key]
+            name = parts[2].strip()
+        else:
+            name = " ".join(parts[1:]).strip()
+        if not name:
+            await message.answer("Укажи название материала после команды.")
+            return
         reply = message.reply_to_message
         if not reply:
             await message.answer("Ответь командой на сообщение с фото (для арта) или аудио (для песни).")
@@ -574,8 +595,10 @@ async def handle_message(message: Message, bot: Bot):
                 "ON CONFLICT(kind,name) DO UPDATE SET "
                 "file_id=EXCLUDED.file_id, "
                 "owner_id=EXCLUDED.owner_id, "
+                "rarity=EXCLUDED.rarity, "
+                "reward=EXCLUDED.reward, "
                 "archive_message_id=CASE WHEN EXCLUDED.archive_message_id != 0 THEN EXCLUDED.archive_message_id ELSE media.archive_message_id END",
-                (kind, name, file_id, user_id, "Обычный", 5, archive_msg_id),
+                (kind, name, file_id, user_id, rarity, reward, archive_msg_id),
             )
         else:
             db_execute(
@@ -583,11 +606,20 @@ async def handle_message(message: Message, bot: Bot):
                 "ON CONFLICT(kind,name) DO UPDATE SET "
                 "file_id=excluded.file_id, "
                 "owner_id=excluded.owner_id, "
+                "rarity=excluded.rarity, "
+                "reward=excluded.reward, "
                 "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
-                (kind, name, file_id, user_id, "Обычный", 5, archive_msg_id),
+                (kind, name, file_id, user_id, rarity, reward, archive_msg_id),
             )
         db_commit()
-        await message.answer(f"✅ {'Арт' if kind == 'art' else 'Песня'} «{name}» добавлен(а) в Neon.")
+        cloud_note = " и в облачный канал" if archive_msg_id else ""
+        if kind == "art":
+            await message.answer(
+                f"✅ Арт «{name}» добавлен в Neon{cloud_note} "
+                f"(редкость: {rarity}, награда: {reward} 🪙)."
+            )
+        else:
+            await message.answer(f"✅ Песня «{name}» добавлена в Neon{cloud_note}.")
         return
 
     if action == "редкость":
@@ -670,4 +702,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
