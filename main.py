@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS bot_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS stickers (
+    name TEXT PRIMARY KEY COLLATE NOCASE,
+    file_id TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """)
 db.commit()
 
@@ -147,9 +153,12 @@ HELP = """🌱 Команды Зундамон
 зунда удалить арт НАЗВАНИЕ
 зунда удалить песню НАЗВАНИЕ
 
-Стикер:
-Администратор отвечает на стикер командой «зунда установить пр».
-Все используют «зунда пр», чтобы отправить выбранный стикер.
+Стикеры:
+Админ отвечает на стикер: зунда установить НАЗВАНИЕ
+Например: зунда установить привет
+Все вызывают: зунда привет
+зунда стикеры — список названий
+зунда удалить стикер НАЗВАНИЕ — удалить (админ)
 
 ИИ:
 зунда ии | зунда стоп
@@ -291,29 +300,43 @@ async def all_messages(message: Message):
             db.commit()
             await message.reply("ИИ выключен."); return
 
-        if command == "установить" and len(args) >= 1 and args[0].lower() == "пр":
+        if command == "установить":
             if not is_admin(u.id):
-                await message.reply("Устанавливать общий стикер может только администратор.")
+                await message.reply("Устанавливать общие стикеры может только администратор.")
+                return
+            name = " ".join(args).strip()
+            if not name:
+                await message.reply("Укажи название: ответь на стикер командой «зунда установить привет».")
                 return
             replied = message.reply_to_message
             if not replied or not replied.sticker:
-                await message.reply("Ответь этой командой на сообщение со стикером: зунда установить пр")
+                await message.reply(f"Ответь этой командой на стикер, который хочешь сохранить под названием «{name}».")
                 return
             cur.execute(
-                "INSERT OR REPLACE INTO bot_settings(key,value) VALUES ('pr_sticker',?)",
-                (replied.sticker.file_id,)
+                "INSERT OR REPLACE INTO stickers(name,file_id,owner_id) VALUES (?,?,?)",
+                (name, replied.sticker.file_id, u.id)
             )
             db.commit()
-            await message.reply("✅ Стикер для команды «зунда пр» установлен!")
+            await message.reply(f"✅ Стикер сохранён под названием «{name}»! Вызов: зунда {name}")
             return
 
-        if command == "пр":
-            cur.execute("SELECT value FROM bot_settings WHERE key='pr_sticker'")
-            sticker = cur.fetchone()
-            if not sticker:
-                await message.reply("Стикер ещё не выбран. Администратор должен ответить на стикер командой «зунда установить пр».")
+        if command == "стикеры":
+            cur.execute("SELECT name FROM stickers ORDER BY name COLLATE NOCASE")
+            names = [row["name"] for row in cur.fetchall()]
+            if names:
+                await message.reply("🎭 Сохранённые стикеры:\n" + "\n".join(f"• {name} — зунда {name}" for name in names))
             else:
-                await message.answer_sticker(sticker["value"])
+                await message.reply("Пока нет сохранённых стикеров.")
+            return
+
+        if command == "удалить" and len(args) >= 2 and args[0].lower() == "стикер":
+            if not is_admin(u.id):
+                await message.reply("Удалять общие стикеры может только администратор.")
+                return
+            name = " ".join(args[1:]).strip()
+            cur.execute("DELETE FROM stickers WHERE name=? COLLATE NOCASE", (name,))
+            db.commit()
+            await message.reply(f"🗑 Стикер «{name}» удалён." if cur.rowcount else "Стикер с таким названием не найден.")
             return
 
         if command == "добавить":
@@ -390,6 +413,22 @@ async def all_messages(message: Message):
             else:
                 await message.reply("Музыкальная библиотека пока пуста.")
             return
+
+        # Любое сохранённое название после префикса «зунда» вызывает соответствующий стикер.
+        sticker_name = " ".join(parts[1:]).strip()
+        cur.execute("SELECT file_id FROM stickers WHERE name=? COLLATE NOCASE", (sticker_name,))
+        saved_sticker = cur.fetchone()
+        if saved_sticker:
+            await message.answer_sticker(saved_sticker["file_id"])
+            return
+
+        # Старый короткий вызов «зунда пр» оставлен для совместимости.
+        if command == "пр":
+            cur.execute("SELECT file_id FROM stickers WHERE name='пр' COLLATE NOCASE")
+            saved_sticker = cur.fetchone()
+            if saved_sticker:
+                await message.answer_sticker(saved_sticker["file_id"])
+                return
 
         await message.reply("Не знаю такую команду. Напиши «зунда помощь».")
         return
