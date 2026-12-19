@@ -1,372 +1,405 @@
-import asyncio
-import json
-import logging
 import os
 import random
+import asyncio
+import logging
 import sqlite3
-import time
-from pathlib import Path
+from datetime import date
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
+from aiogram.filters import CommandStart
 from openai import AsyncOpenAI
 
 logging.basicConfig(level=logging.INFO)
-log = logging.getLogger("zundamon")
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-DB_PATH = os.getenv("DB_PATH", "zunda.db")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0") or "0")
+AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")
 
-# Gemini offers an OpenAI-compatible API endpoint.
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-AI_MODEL = os.getenv("AI_MODEL", "gemini-3.8-flash")
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN в переменных окружения Render.")
 
-client = (
-    AsyncOpenAI(
-        api_key=GEMINI_API_KEY,
-        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-    )
-    if GEMINI_API_KEY
-    else None
-)
+bot = Bot(token=BOT_TOKEN)
+dp = Dispatcher()
 
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db = sqlite3.connect("zundamon.db", check_same_thread=False)
 db.row_factory = sqlite3.Row
-db.execute("PRAGMA journal_mode=WAL")
-db.executescript("""
+cur = db.cursor()
+
+cur.executescript("""
 CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY,
-    coins INTEGER NOT NULL DEFAULT 0,
-    xp INTEGER NOT NULL DEFAULT 0,
-    daily INTEGER NOT NULL DEFAULT 0,
-    work INTEGER NOT NULL DEFAULT 0,
-    rep INTEGER NOT NULL DEFAULT 0,
-    partner INTEGER,
-    item INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS settings (
-    id INTEGER PRIMARY KEY,
-    ai INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS history (
-    id INTEGER PRIMARY KEY,
-    messages TEXT NOT NULL
+    user_id INTEGER PRIMARY KEY,
+    username TEXT DEFAULT '',
+    name TEXT DEFAULT '',
+    coins INTEGER DEFAULT 100,
+    reputation INTEGER DEFAULT 0,
+    last_daily TEXT DEFAULT '',
+    ai_enabled INTEGER DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS media (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind TEXT NOT NULL,
+    type TEXT NOT NULL,
     name TEXT NOT NULL,
-    file TEXT NOT NULL
+    file_id TEXT NOT NULL,
+    owner_id INTEGER NOT NULL,
+    owner_name TEXT DEFAULT '',
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS marriages (
+    user1 INTEGER NOT NULL,
+    user2 INTEGER NOT NULL,
+    PRIMARY KEY(user1, user2)
 );
 CREATE TABLE IF NOT EXISTS proposals (
-    id INTEGER PRIMARY KEY,
-    target INTEGER NOT NULL
+    target_id INTEGER PRIMARY KEY,
+    proposer_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bot_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 """)
 db.commit()
 
-dp = Dispatcher()
-last_message = {}
-HELP = """🌱 Команды Зундамон
+ai_client = None
+if GEMINI_API_KEY:
+    ai_client = AsyncOpenAI(
+        api_key=GEMINI_API_KEY,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
+    )
 
-зунда помощь — список команд
-зунда профиль — профиль и баланс
-зунда баланс — количество зундакоинов
-зунда работа — заработать монеты (раз в час)
-зунда ежедневка — награда раз в сутки
-зунда топ — рейтинг по монетам
-зунда магазин — магазин
-зунда купить — купить листочек за 50 монет
-зунда инвентарь — твои предметы
-зунда арт — случайный SFW-арт
-зунда песня — случайная песня
-зунда песня НАЗВАНИЕ — выбрать песню
-зунда музыка — список песен
-зунда ии — включить Зунда-ИИ
-зунда стоп — выключить Зунда-ИИ
-зунда репутация — ответом на сообщение
-зунда брак — ответом на сообщение
-зунда согласен — принять предложение
-зунда развод — расторгнуть брак
-зунда дуэль — ответом на сообщение
-зунда монетка — орёл или решка
-
-Команды администратора:
-Ответь на фото: зунда добавить арт НАЗВАНИЕ
-Ответь на аудио: зунда добавить песню НАЗВАНИЕ
-"""
-
-SYSTEM_PROMPT = (
-    "Ты Зунда (Зундамон) — милая, дружелюбная зелёная вымышленная героиня. "
-    "Всегда представляйся Зундой, если тебя спрашивают, кто ты. "
-    "Общайся на русском языке, тепло и немного игриво; иногда используй «дзун» "
-    "и зелёные эмодзи, но не в каждом предложении. Не утверждай, что ты реальный "
-    "человек. Уважай собеседника, не выдавай выдуманные факты за настоящие."
-)
-
-def get_user(uid: int):
-    db.execute("INSERT OR IGNORE INTO users(id) VALUES(?)", (uid,))
-    db.commit()
-    return db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
-
-def update_user(uid: int, fields: str, values=()):
-    db.execute(f"UPDATE users SET {fields} WHERE id=?", (*values, uid))
-    db.commit()
-
-def ai_enabled(uid: int) -> bool:
-    row = db.execute("SELECT ai FROM settings WHERE id=?", (uid,)).fetchone()
-    return bool(row and row["ai"])
-
-def set_ai(uid: int, enabled: bool):
-    db.execute(
-        "INSERT INTO settings(id, ai) VALUES(?, ?) "
-        "ON CONFLICT(id) DO UPDATE SET ai=excluded.ai",
-        (uid, int(enabled)),
+def ensure_user(user_id: int, username: str = "", name: str = ""):
+    cur.execute(
+        "INSERT OR IGNORE INTO users(user_id, username, name) VALUES (?, ?, ?)",
+        (user_id, username or "", name or "Игрок")
+    )
+    cur.execute(
+        "UPDATE users SET username=?, name=? WHERE user_id=?",
+        (username or "", name or "Игрок", user_id)
     )
     db.commit()
+    cur.execute("SELECT * FROM users WHERE user_id=?", (user_id,))
+    return cur.fetchone()
 
-async def answer_with_ai(message: Message, uid: int, text: str):
-    if client is None:
-        await message.answer(
-            "Дзун! Для Зунда-ИИ пока не добавлен GEMINI_API_KEY в Render."
-        )
-        return
-    now = time.time()
-    if now - last_message.get(("ai", uid), 0) < 2:
-        return
-    last_message[("ai", uid)] = now
+def change_coins(user_id: int, amount: int):
+    cur.execute("UPDATE users SET coins=coins+? WHERE user_id=?", (amount, user_id))
+    db.commit()
 
-    row = db.execute("SELECT messages FROM history WHERE id=?", (uid,)).fetchone()
-    history = json.loads(row["messages"]) if row else []
-    # Keep only recent turns so the prompt does not grow without limit.
-    history = history[-10:]
+def is_admin(user_id: int) -> bool:
+    return ADMIN_ID != 0 and user_id == ADMIN_ID
+
+def get_target_id(message: Message):
+    if message.reply_to_message and message.reply_to_message.from_user:
+        return message.reply_to_message.from_user.id
+    return None
+
+async def gemini_reply(message: Message, prompt: str):
+    if not ai_client:
+        await message.reply("ИИ пока не настроен. Добавь GEMINI_API_KEY в переменные Render.")
+        return
     try:
-        result = await client.chat.completions.create(
+        response = await ai_client.chat.completions.create(
             model=AI_MODEL,
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                *history,
-                {"role": "user", "content": text[:4000]},
+                {"role": "system", "content":
+                 "Ты Зунда — добрая дружелюбная вымышленная зелёная героиня. "
+                 "Общайся на русском, иногда говори «дзун». Будь понятной и доброжелательной."},
+                {"role": "user", "content": prompt}
             ],
             temperature=0.8,
-            max_tokens=500,
+            max_tokens=700
         )
-        reply = result.choices[0].message.content or "Дзун, я немного задумалась! 💚"
-        history.extend([
-            {"role": "user", "content": text[:4000]},
-            {"role": "assistant", "content": reply[:4000]},
-        ])
-        db.execute(
-            "INSERT INTO history(id, messages) VALUES(?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET messages=excluded.messages",
-            (uid, json.dumps(history[-12:], ensure_ascii=False)),
-        )
-        db.commit()
-        await message.answer(reply[:4000], parse_mode=None)
+        answer = response.choices[0].message.content or "Я задумалась… Попробуй ещё раз, дзун!"
+        await message.reply(answer[:4000])
     except Exception:
-        log.exception("Gemini request failed")
-        await message.answer(
-            "Ой, дзун! Зунда сейчас не смогла связаться с нейросетью. "
-            "Проверь API-ключ, лимиты и модель в настройках Render."
-        )
+        logging.exception("Gemini request failed")
+        await message.reply("Не получилось связаться с ИИ. Проверь ключ Gemini и логи Render.")
+
+@dp.message(CommandStart())
+async def start(message: Message):
+    u = message.from_user
+    ensure_user(u.id, u.username, u.full_name)
+    await message.answer(
+        "Привет! Я Зундамон, дзун! 🌱\n"
+        "Напиши «зунда помощь», чтобы увидеть команды.\n"
+        "Для общения с ИИ включи «зунда ии»."
+    )
+
+HELP = """🌱 Команды Зундамон
+
+Профиль и экономика:
+зунда профиль | зунда баланс | зунда работа
+зунда ежедневка | зунда топ | зунда магазин
+зунда купить семечко | зунда инвентарь
+
+Игры:
+зунда монетка
+зунда репутация (ответом на сообщение)
+зунда дуэль (ответом на сообщение)
+зунда брак (ответом на сообщение)
+зунда согласен | зунда развод
+
+Арты и музыка:
+Ответь на фото: зунда добавить арт НАЗВАНИЕ
+Ответь на аудио: зунда добавить песню НАЗВАНИЕ
+зунда арт [НАЗВАНИЕ] | зунда музыка [НАЗВАНИЕ]
+зунда удалить арт НАЗВАНИЕ
+зунда удалить песню НАЗВАНИЕ
+
+Стикер:
+Администратор отвечает на стикер командой «зунда установить пр».
+Все используют «зунда пр», чтобы отправить выбранный стикер.
+
+ИИ:
+зунда ии | зунда стоп
+
+Добавлять материалы могут все. Удалять свои материалы может автор,
+администратор может удалять любые материалы."""
 
 @dp.message(F.text | F.caption)
-async def handle_message(message: Message):
-    if not message.from_user or message.from_user.is_bot:
+async def all_messages(message: Message):
+    if not message.from_user:
+        return
+    u = message.from_user
+    user = ensure_user(u.id, u.username, u.full_name)
+    raw = (message.text or message.caption or "").strip()
+    if not raw:
         return
 
-    uid = message.from_user.id
-    current_user = get_user(uid)
-    text = (message.text or message.caption or "").strip()
-    lowered = text.lower()
-    now = int(time.time())
-
-    # Commands must start with "зунда". In AI mode, ordinary text is sent to Gemini.
-    if not (lowered == "зунда" or lowered.startswith("зунда ")):
-        if message.text and not lowered.startswith("/") and ai_enabled(uid):
-            await answer_with_ai(message, uid, message.text)
-        elif message.text and not lowered.startswith("/") and now - last_message.get(("xp", uid), 0) >= 60:
-            update_user(uid, "xp=xp+1")
-            last_message[("xp", uid)] = now
-        return
-
-    command_text = text[5:].strip()
-    parts = command_text.split(maxsplit=1)
-    command = parts[0].lower() if parts else "помощь"
-    argument = parts[1].strip() if len(parts) > 1 else ""
-
-    if command in ("помощь", "help"):
-        await message.answer(HELP)
-
-    elif command in ("профиль", "баланс"):
-        partner = current_user["partner"] or "нет"
-        await message.answer(
-            f"🌱 {message.from_user.first_name}\n"
-            f"🪙 Зундакоины: {current_user['coins']}\n"
-            f"⭐ Уровень: {1 + current_user['xp'] // 20} "
-            f"(опыт: {current_user['xp']})\n"
-            f"💚 Репутация: {current_user['rep']}\n"
-            f"💍 Партнёр ID: {partner}"
-        )
-
-    elif command in ("работа", "ежедневка"):
-        field = "work" if command == "работа" else "daily"
-        delay = 3600 if field == "work" else 86400
-        amount = random.randint(10, 30) if field == "work" else 100
-        elapsed = now - current_user[field]
-        if elapsed < delay:
-            remaining = delay - elapsed
-            await message.answer(f"Подожди ещё примерно {max(1, remaining // 60)} мин., дзун!")
-        else:
-            update_user(uid, f"{field}=?, coins=coins+?", (now, amount))
-            await message.answer(f"🪙 Тебе начислено {amount} зундакоинов!")
-
-    elif command == "топ":
-        rows = db.execute(
-            "SELECT id, coins FROM users ORDER BY coins DESC LIMIT 10"
-        ).fetchall()
-        lines = [f"{i}. ID {row['id']}: {row['coins']} 🪙" for i, row in enumerate(rows, 1)]
-        await message.answer("🏆 Топ Зундамон:\n" + ("\n".join(lines) or "Пока пусто."))
-
-    elif command == "магазин":
-        await message.answer("🛒 Магазин:\n🍃 Листочек — 50 зундакоинов.\nКоманда: зунда купить")
-
-    elif command == "купить":
-        if current_user["coins"] < 50:
-            await message.answer("Не хватает зундакоинов, дзун!")
-        else:
-            update_user(uid, "coins=coins-50, item=item+1")
-            await message.answer("🍃 Ты купил листочек!")
-
-    elif command == "инвентарь":
-        await message.answer(f"🎒 Твой инвентарь:\n🍃 Листочки: {current_user['item']}")
-
-    elif command == "монетка":
-        await message.answer(random.choice(["🪙 Орёл!", "🪙 Решка!"]))
-
-    elif command in ("арт", "песня", "музыка"):
-        kind = "art" if command == "арт" else "song"
-        rows = db.execute("SELECT * FROM media WHERE kind=? ORDER BY id", (kind,)).fetchall()
-        if command == "музыка":
-            names = [row["name"] for row in rows]
-            await message.answer("🎵 Музыка Зундамон:\n" + ("\n".join(names) if names else "Библиотека пока пуста."))
+    if raw.lower().startswith("зунда"):
+        parts = raw.split()
+        if len(parts) < 2:
+            await message.reply("Напиши «зунда помощь».")
             return
-        if argument:
-            rows = [row for row in rows if row["name"].casefold() == argument.casefold()]
-        if not rows:
-            await message.answer("Пока такого файла нет в библиотеке, дзун!")
-            return
-        selected = random.choice(rows)
-        if kind == "art":
-            await message.answer_photo(selected["file"], caption=selected["name"])
-        else:
-            await message.answer_audio(selected["file"], caption=selected["name"])
+        command = parts[1].lower()
+        args = parts[2:]
+        argument = " ".join(args).strip()
 
-    elif command == "добавить":
-        if uid != ADMIN_ID or ADMIN_ID == 0:
-            await message.answer("Эта команда доступна только администратору.")
-            return
-        if not message.reply_to_message:
-            await message.answer("Ответь командой на фото или аудиофайл.")
-            return
-        add_parts = argument.split(maxsplit=1)
-        if len(add_parts) != 2:
-            await message.answer("Формат: зунда добавить арт НАЗВАНИЕ или зунда добавить песню НАЗВАНИЕ")
-            return
-        media_type, name = add_parts[0].lower(), add_parts[1]
-        replied = message.reply_to_message
-        if media_type == "арт" and replied.photo:
-            kind, file_id = "art", replied.photo[-1].file_id
-        elif media_type in ("песню", "песня") and replied.audio:
-            kind, file_id = "song", replied.audio.file_id
-        else:
-            await message.answer("Для арта нужно фото, для песни — аудиофайл.")
-            return
-        db.execute(
-            "INSERT INTO media(kind, name, file) VALUES(?, ?, ?)",
-            (kind, name, file_id),
-        )
-        db.commit()
-        await message.answer("Добавлено! Для артов используй только безопасные SFW-изображения 💚")
+        if command in ("помощь", "help", "команды"):
+            await message.reply(HELP); return
 
-    elif command == "ии":
-        if client is None:
-            await message.answer("Дзун! Сначала добавь GEMINI_API_KEY в Environment на Render.")
-            return
-        set_ai(uid, True)
-        await message.answer(
-            "Зунда-а-а! 💚 Я Зунда, твоя зелёная подружка! "
-            "Теперь можешь просто писать мне. Чтобы выключить меня: зунда стоп."
-        )
+        if command == "профиль":
+            await message.reply(
+                f"🌿 Профиль {user['name']}\n🪙 Монеты: {user['coins']}\n"
+                f"⭐ Репутация: {user['reputation']}\n🆔 ID: {u.id}"
+            ); return
 
-    elif command == "стоп":
-        set_ai(uid, False)
-        await message.answer("Хорошо! Зунда пока помолчит. До встречи, дзун! 🌱")
+        if command == "баланс":
+            await message.reply(f"🪙 У тебя {user['coins']} монет."); return
 
-    elif command in ("репутация", "брак", "дуэль"):
-        target_message = message.reply_to_message
-        target_user = target_message.from_user if target_message else None
-        if not target_user or target_user.is_bot or target_user.id == uid:
-            await message.answer("Ответь этой командой на сообщение другого участника.")
+        if command == "работа":
+            reward = random.randint(15, 45)
+            change_coins(u.id, reward)
+            await message.reply(f"Ты помог Зунде собрать листья и получил {reward} монет! 🌿"); return
+
+        if command == "ежедневка":
+            today = date.today().isoformat()
+            cur.execute("SELECT last_daily FROM users WHERE user_id=?", (u.id,))
+            if cur.fetchone()["last_daily"] == today:
+                await message.reply("Ты уже забрал ежедневную награду. Приходи завтра!")
+            else:
+                cur.execute("UPDATE users SET coins=coins+100, last_daily=? WHERE user_id=?", (today, u.id))
+                db.commit()
+                await message.reply("🎁 Ежедневная награда: +100 монет!")
             return
-        target_id = target_user.id
-        target_data = get_user(target_id)
+
+        if command == "топ":
+            cur.execute("SELECT name, coins FROM users ORDER BY coins DESC LIMIT 10")
+            rows = cur.fetchall()
+            lines = ["🏆 Топ игроков:"]
+            lines += [f"{i}. {r['name']} — {r['coins']} 🪙" for i, r in enumerate(rows, 1)]
+            await message.reply("\n".join(lines)); return
+
+        if command == "магазин":
+            await message.reply("🛍 Семечко — 50 монет. Купить: зунда купить семечко"); return
+
+        if command == "купить":
+            if argument.lower() != "семечко":
+                await message.reply("В магазине есть семечко.")
+            elif user["coins"] < 50:
+                await message.reply("Не хватает монет.")
+            else:
+                change_coins(u.id, -50)
+                await message.reply("Ты купил волшебное семечко! 🌱")
+            return
+
+        if command == "инвентарь":
+            await message.reply("🎒 Пока инвентарь пуст."); return
+
+        if command == "монетка":
+            await message.reply(f"🪙 Выпало: {random.choice(['Орёл', 'Решка'])}!"); return
 
         if command == "репутация":
-            update_user(target_id, "rep=rep+1")
-            await message.answer("💚 Репутация участника увеличена на 1!")
-        elif command == "дуэль":
-            winner = random.choice([message.from_user.first_name, target_user.first_name])
-            await message.answer(f"⚔️ В дуэли победил(а): {winner}!")
-        elif current_user["partner"] or target_data["partner"]:
-            await message.answer("Кто-то из вас уже состоит в браке.")
-        else:
-            db.execute(
-                "INSERT INTO proposals(id, target) VALUES(?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET target=excluded.target",
-                (uid, target_id),
+            target = get_target_id(message)
+            if not target or target == u.id:
+                await message.reply("Ответь на сообщение другого пользователя командой «зунда репутация».")
+            else:
+                ensure_user(target)
+                cur.execute("UPDATE users SET reputation=reputation+1 WHERE user_id=?", (target,))
+                db.commit()
+                await message.reply("⭐ Репутация повышена!")
+            return
+
+        if command == "дуэль":
+            target = get_target_id(message)
+            if not target or target == u.id:
+                await message.reply("Ответь на сообщение соперника командой «зунда дуэль».")
+            elif random.choice([True, False]):
+                change_coins(u.id, 25)
+                await message.reply("⚔️ Ты победил и получил 25 монет!")
+            else:
+                await message.reply("⚔️ В этот раз соперник победил!")
+            return
+
+        if command == "брак":
+            target = get_target_id(message)
+            if not target or target == u.id:
+                await message.reply("Ответь на сообщение пользователя командой «зунда брак».")
+            else:
+                cur.execute("INSERT OR REPLACE INTO proposals(target_id, proposer_id) VALUES (?,?)", (target, u.id))
+                db.commit()
+                await message.reply("💍 Предложение отправлено! Получатель может написать «зунда согласен».")
+            return
+
+        if command == "согласен":
+            cur.execute("SELECT proposer_id FROM proposals WHERE target_id=?", (u.id,))
+            proposal = cur.fetchone()
+            if not proposal:
+                await message.reply("У тебя нет ожидающего предложения.")
+            else:
+                proposer = proposal["proposer_id"]
+                cur.execute("INSERT OR IGNORE INTO marriages(user1,user2) VALUES (?,?)",
+                            (min(u.id, proposer), max(u.id, proposer)))
+                cur.execute("DELETE FROM proposals WHERE target_id=?", (u.id,))
+                db.commit()
+                await message.reply("💚 Поздравляю! Теперь вы пара!")
+            return
+
+        if command == "развод":
+            cur.execute("DELETE FROM marriages WHERE user1=? OR user2=?", (u.id, u.id))
+            db.commit()
+            await message.reply("💔 Брак завершён, если он был."); return
+
+        if command == "ии":
+            cur.execute("UPDATE users SET ai_enabled=1 WHERE user_id=?", (u.id,))
+            db.commit()
+            await message.reply("ИИ включён! Напиши мне сообщение, и я отвечу, дзун!"); return
+
+        if command == "стоп":
+            cur.execute("UPDATE users SET ai_enabled=0 WHERE user_id=?", (u.id,))
+            db.commit()
+            await message.reply("ИИ выключен."); return
+
+        if command == "установить" and len(args) >= 1 and args[0].lower() == "пр":
+            if not is_admin(u.id):
+                await message.reply("Устанавливать общий стикер может только администратор.")
+                return
+            replied = message.reply_to_message
+            if not replied or not replied.sticker:
+                await message.reply("Ответь этой командой на сообщение со стикером: зунда установить пр")
+                return
+            cur.execute(
+                "INSERT OR REPLACE INTO bot_settings(key,value) VALUES ('pr_sticker',?)",
+                (replied.sticker.file_id,)
             )
             db.commit()
-            await message.answer("💍 Предложение отправлено! Второму участнику нужно написать: зунда согласен")
-
-    elif command == "согласен":
-        proposal = db.execute("SELECT id FROM proposals WHERE target=?", (uid,)).fetchone()
-        if not proposal:
-            await message.answer("У тебя нет активного предложения, дзун!")
+            await message.reply("✅ Стикер для команды «зунда пр» установлен!")
             return
-        other_id = proposal["id"]
-        other_data = get_user(other_id)
-        if current_user["partner"] or other_data["partner"]:
-            await message.answer("Кто-то из вас уже состоит в браке.")
+
+        if command == "пр":
+            cur.execute("SELECT value FROM bot_settings WHERE key='pr_sticker'")
+            sticker = cur.fetchone()
+            if not sticker:
+                await message.reply("Стикер ещё не выбран. Администратор должен ответить на стикер командой «зунда установить пр».")
+            else:
+                await message.answer_sticker(sticker["value"])
             return
-        update_user(uid, "partner=?", (other_id,))
-        update_user(other_id, "partner=?", (uid,))
-        db.execute("DELETE FROM proposals WHERE id IN (?, ?)", (uid, other_id))
-        db.commit()
-        await message.answer("💍 Поздравляю! Теперь вы пара Зундамон!")
 
-    elif command == "развод":
-        partner_id = current_user["partner"]
-        if partner_id:
-            update_user(partner_id, "partner=NULL")
-            update_user(uid, "partner=NULL")
-            await message.answer("💔 Брак расторгнут.")
-        else:
-            await message.answer("Ты пока не состоишь в браке.")
+        if command == "добавить":
+            if len(args) < 2:
+                await message.reply("Использование: зунда добавить арт НАЗВАНИЕ или зунда добавить песню НАЗВАНИЕ")
+                return
+            kind, name = args[0].lower(), " ".join(args[1:]).strip()
+            replied = message.reply_to_message
+            file_id, db_kind = None, None
+            if kind == "арт":
+                db_kind = "art"
+                if replied and replied.photo:
+                    file_id = replied.photo[-1].file_id
+                elif message.photo:
+                    file_id = message.photo[-1].file_id
+            elif kind == "песня":
+                db_kind = "song"
+                if replied and replied.audio:
+                    file_id = replied.audio.file_id
+                elif replied and replied.voice:
+                    file_id = replied.voice.file_id
+                elif replied and replied.document and (replied.document.mime_type or "").startswith("audio/"):
+                    file_id = replied.document.file_id
+                elif message.audio:
+                    file_id = message.audio.file_id
+            else:
+                await message.reply("Укажи тип: арт или песня."); return
+            if not name:
+                await message.reply("Добавь название материала."); return
+            if not file_id:
+                await message.reply("Сначала отправь фото или аудио, затем ответь на него командой добавления."); return
+            cur.execute("INSERT INTO media(type,name,file_id,owner_id,owner_name) VALUES (?,?,?,?,?)",
+                        (db_kind, name, file_id, u.id, u.full_name[:60]))
+            db.commit()
+            await message.reply(f"✅ «{name}» добавлено! Автор: {u.full_name}")
+            return
 
-    else:
-        await message.answer("Не знаю такую команду, дзун! Напиши «зунда помощь».")
+        if command == "удалить":
+            if len(args) < 2:
+                await message.reply("Использование: зунда удалить арт НАЗВАНИЕ или зунда удалить песню НАЗВАНИЕ"); return
+            kind, name = args[0].lower(), " ".join(args[1:]).strip()
+            if kind not in ("арт", "песня"):
+                await message.reply("Укажи тип: арт или песня."); return
+            db_kind = "art" if kind == "арт" else "song"
+            if is_admin(u.id):
+                cur.execute("DELETE FROM media WHERE type=? AND name=?", (db_kind, name))
+            else:
+                cur.execute("DELETE FROM media WHERE type=? AND name=? AND owner_id=?", (db_kind, name, u.id))
+            count = cur.rowcount
+            db.commit()
+            await message.reply(f"🗑 Удалено: {name}" if count else "Не нашёл твой материал с таким названием. Чужие материалы может удалять администратор.")
+            return
+
+        if command == "арт":
+            if argument:
+                cur.execute("SELECT * FROM media WHERE type='art' AND name=? ORDER BY id DESC LIMIT 1", (argument,))
+            else:
+                cur.execute("SELECT * FROM media WHERE type='art' ORDER BY RANDOM() LIMIT 1")
+            item = cur.fetchone()
+            if item:
+                await message.answer_photo(item["file_id"], caption=f"🎨 {item['name']}\\nАвтор: {item['owner_name']}")
+            else:
+                await message.reply("Артов пока нет. Ответь на фото командой «зунда добавить арт НАЗВАНИЕ».")
+            return
+
+        if command in ("музыка", "песня"):
+            if argument:
+                cur.execute("SELECT * FROM media WHERE type='song' AND name=? ORDER BY id DESC LIMIT 1", (argument,))
+            else:
+                cur.execute("SELECT * FROM media WHERE type='song' ORDER BY RANDOM() LIMIT 1")
+            item = cur.fetchone()
+            if item:
+                await message.answer_audio(item["file_id"], caption=f"🎵 {item['name']}\\nАвтор: {item['owner_name']}")
+            else:
+                await message.reply("Музыкальная библиотека пока пуста.")
+            return
+
+        await message.reply("Не знаю такую команду. Напиши «зунда помощь».")
+        return
+
+    cur.execute("SELECT ai_enabled FROM users WHERE user_id=?", (u.id,))
+    if cur.fetchone()["ai_enabled"]:
+        await gemini_reply(message, raw)
 
 async def main():
-    if not BOT_TOKEN:
-        raise RuntimeError("Не задана переменная окружения BOT_TOKEN в Render.")
-    bot = Bot(token=BOT_TOKEN)
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await bot.session.close()
-        db.close()
+    await dp.start_polling(bot)
 
 if __name__ == "__main__":
     asyncio.run(main())
