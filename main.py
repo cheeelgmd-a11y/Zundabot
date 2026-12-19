@@ -1,13 +1,15 @@
 import asyncio
+import io
+import json
 import logging
 import os
 import random
 import sqlite3
 from datetime import date
+from typing import Any
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.types import BufferedInputFile, Message
 
 logging.basicConfig(level=logging.INFO)
 
@@ -15,6 +17,17 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
+
+STORAGE_CHANNEL_RAW = os.getenv("STORAGE_CHANNEL_ID", "").strip()
+STORAGE_CHANNEL_ID: int | None = None
+if STORAGE_CHANNEL_RAW:
+    try:
+        STORAGE_CHANNEL_ID = int(STORAGE_CHANNEL_RAW)
+    except ValueError:
+        logging.warning("Некорректный STORAGE_CHANNEL_ID: %s", STORAGE_CHANNEL_RAW)
+
+CATALOG_FILENAME = "zundamon_catalog.json"
+CATALOG_CAPTION_PREFIX = "ZUNDAMON_CATALOG_V1"
 
 # Несколько администраторов: ADMIN_IDS=123456789,987654321
 # Для совместимости также поддерживается старый ADMIN_ID.
@@ -61,6 +74,10 @@ conn = sqlite3.connect(DATABASE)
 conn.row_factory = sqlite3.Row
 db = conn.cursor()
 
+# Синхронизация облачного каталога с сериализацией обновлений
+_catalog_lock = asyncio.Lock()
+_bot_ref: Bot | None = None
+
 
 def init_db():
     db.executescript("""
@@ -79,6 +96,7 @@ def init_db():
         owner_id INTEGER NOT NULL,
         rarity TEXT DEFAULT 'Обычный',
         reward INTEGER DEFAULT 5,
+        archive_message_id INTEGER DEFAULT 0,
         UNIQUE(kind, name)
     );
     CREATE TABLE IF NOT EXISTS media_claims (
@@ -96,12 +114,13 @@ def init_db():
         PRIMARY KEY(user1, user2)
     );
     """)
-    # Миграция старой базы данных.
     columns = {row["name"] for row in db.execute("PRAGMA table_info(media)").fetchall()}
     if "rarity" not in columns:
         db.execute("ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'")
     if "reward" not in columns:
         db.execute("ALTER TABLE media ADD COLUMN reward INTEGER DEFAULT 5")
+    if "archive_message_id" not in columns:
+        db.execute("ALTER TABLE media ADD COLUMN archive_message_id INTEGER DEFAULT 0")
     conn.commit()
 
 
@@ -127,6 +146,182 @@ def set_setting(key: str, value: str):
         (key, value),
     )
     conn.commit()
+
+
+def build_catalog_payload() -> dict[str, Any]:
+    media_rows = db.execute(
+        "SELECT id, kind, name, file_id, owner_id, rarity, reward, archive_message_id "
+        "FROM media ORDER BY id"
+    ).fetchall()
+
+    claim_rows = db.execute(
+        "SELECT mc.user_id, m.kind, m.name "
+        "FROM media_claims mc JOIN media m ON m.id = mc.media_id"
+    ).fetchall()
+    claims_map: dict[tuple[str, str], list[int]] = {}
+    for row in claim_rows:
+        key = (row["kind"], row["name"].lower())
+        claims_map.setdefault(key, []).append(int(row["user_id"]))
+
+    media_items = []
+    for row in media_rows:
+        key = (row["kind"], row["name"].lower())
+        media_items.append({
+            "kind": row["kind"],
+            "name": row["name"],
+            "file_id": row["file_id"],
+            "owner_id": int(row["owner_id"]),
+            "rarity": row["rarity"] or "Обычный",
+            "reward": int(row["reward"] if row["reward"] is not None else 5),
+            "archive_message_id": int(row["archive_message_id"] or 0),
+            "claimed_by": sorted(set(claims_map.get(key, []))),
+        })
+
+    sticker_rows = db.execute(
+        "SELECT key, value FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key"
+    ).fetchall()
+    stickers = {
+        row["key"].split(":", 1)[1]: row["value"]
+        for row in sticker_rows
+    }
+
+    return {
+        "version": 1,
+        "media": media_items,
+        "stickers": stickers,
+    }
+
+
+def apply_catalog_payload(payload: dict[str, Any]):
+    media_items = payload.get("media") or []
+    stickers = payload.get("stickers") or {}
+
+    for item in media_items:
+        kind = str(item.get("kind", "")).strip()
+        name = str(item.get("name", "")).strip()
+        file_id = str(item.get("file_id", "")).strip()
+        if not kind or not name or not file_id:
+            continue
+        owner_id = int(item.get("owner_id") or 0)
+        rarity = str(item.get("rarity") or "Обычный")
+        reward = int(item.get("reward") if item.get("reward") is not None else 5)
+        archive_msg_id = int(item.get("archive_message_id") or 0)
+
+        db.execute(
+            "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(kind, name) DO UPDATE SET "
+            "file_id=excluded.file_id, "
+            "owner_id=CASE WHEN excluded.owner_id != 0 THEN excluded.owner_id ELSE media.owner_id END, "
+            "rarity=excluded.rarity, "
+            "reward=excluded.reward, "
+            "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
+            (kind, name, file_id, owner_id, rarity, reward, archive_msg_id),
+        )
+        media_row = db.execute(
+            "SELECT id FROM media WHERE kind=? AND lower(name)=lower(?)",
+            (kind, name),
+        ).fetchone()
+        if media_row:
+            for uid in item.get("claimed_by") or []:
+                try:
+                    uid_int = int(uid)
+                except (TypeError, ValueError):
+                    continue
+                db.execute(
+                    "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, '')",
+                    (uid_int,),
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO media_claims(user_id, media_id) VALUES(?, ?)",
+                    (uid_int, media_row["id"]),
+                )
+
+    for s_name, s_file_id in stickers.items():
+        if s_name and s_file_id:
+            db.execute(
+                "INSERT INTO bot_settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("sticker:" + str(s_name).lower(), str(s_file_id)),
+            )
+
+    conn.commit()
+
+
+async def archive_message_to_channel(bot: Bot, source_message: Message, tag: str) -> int:
+    if not STORAGE_CHANNEL_ID:
+        return 0
+    try:
+        copied = await bot.copy_message(
+            chat_id=STORAGE_CHANNEL_ID,
+            from_chat_id=source_message.chat.id,
+            message_id=source_message.message_id,
+        )
+        await bot.send_message(
+            chat_id=STORAGE_CHANNEL_ID,
+            text=f"📦 Архив: {tag}",
+            reply_to_message_id=copied.message_id,
+        )
+        return int(copied.message_id)
+    except Exception:
+        logging.exception("Не удалось скопировать материал в STORAGE_CHANNEL_ID")
+        return 0
+
+
+async def save_catalog_to_channel(bot: Bot):
+    if not STORAGE_CHANNEL_ID:
+        return
+    async with _catalog_lock:
+        try:
+            payload = build_catalog_payload()
+            raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            doc = BufferedInputFile(raw_bytes, filename=CATALOG_FILENAME)
+            sent = await bot.send_document(
+                chat_id=STORAGE_CHANNEL_ID,
+                document=doc,
+                caption=f"{CATALOG_CAPTION_PREFIX} | items={len(payload['media'])} | stickers={len(payload['stickers'])}",
+            )
+            await bot.pin_chat_message(
+                chat_id=STORAGE_CHANNEL_ID,
+                message_id=sent.message_id,
+                disable_notification=True,
+            )
+        except Exception:
+            logging.exception("Не удалось сохранить и закрепить %s в канале", CATALOG_FILENAME)
+
+
+async def restore_catalog_from_channel(bot: Bot):
+    if not STORAGE_CHANNEL_ID:
+        logging.info("STORAGE_CHANNEL_ID не задан — облачное восстановление отключено.")
+        return
+    async with _catalog_lock:
+        try:
+            chat = await bot.get_chat(STORAGE_CHANNEL_ID)
+            pinned = getattr(chat, "pinned_message", None)
+            if not pinned or not pinned.document:
+                logging.info("В канале хранилища нет закреплённого каталога %s.", CATALOG_FILENAME)
+                return
+            if pinned.document.file_name and pinned.document.file_name != CATALOG_FILENAME:
+                logging.warning("Закреплённый документ имеет имя %s, пропускаю.", pinned.document.file_name)
+                return
+            buf = io.BytesIO()
+            await bot.download(pinned.document, destination=buf)
+            buf.seek(0)
+            payload = json.loads(buf.read().decode("utf-8"))
+            if not isinstance(payload, dict):
+                return
+            apply_catalog_payload(payload)
+            logging.info(
+                "Каталог восстановлен из канала: артов/песен=%s, стикеров=%s",
+                len(payload.get("media") or []),
+                len(payload.get("stickers") or {}),
+            )
+        except Exception:
+            logging.exception("Не удалось восстановить каталог из STORAGE_CHANNEL_ID")
+
+
+def schedule_catalog_sync(bot: Bot):
+    asyncio.create_task(save_catalog_to_channel(bot))
 
 
 def parse_command(text: str):
@@ -194,6 +389,7 @@ async def send_media(bot: Bot, message: Message, kind: str, name: str = ""):
             )
             conn.commit()
             reward_text = f"\n🎁 Награда: +{item['reward']} зундамонет"
+            schedule_catalog_sync(bot)
         caption = f"🎨 {item['name']}\nРедкость: {item['rarity']}{reward_text}"
         await message.answer_photo(item["file_id"], caption=caption)
     else:
@@ -302,7 +498,7 @@ async def handle_message(message: Message, bot: Bot):
         await send_media(bot, message, "art", arg)
         return
 
-    if action in ("песня", "песню", "музыка"):
+    if action in ("песня", "музыка"):
         await send_media(bot, message, "song", arg)
         return
 
@@ -323,8 +519,11 @@ async def handle_message(message: Message, bot: Bot):
         if not reply or not reply.sticker:
             await message.answer("Нужно ответить этой командой именно на сообщение со стикером.")
             return
-        set_setting("sticker:" + arg.lower(), reply.sticker.file_id)
-        await message.answer(f"✅ Стикер «{arg}» сохранён! Вызов: зунда {arg}")
+        sticker_name = arg.lower()
+        set_setting("sticker:" + sticker_name, reply.sticker.file_id)
+        await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
+        await save_catalog_to_channel(bot)
+        await message.answer(f"✅ Стикер «{arg}» сохранён и заархивирован! Вызов: зунда {arg}")
         return
 
     if action == "удалить" and arg.lower().startswith("стикер "):
@@ -334,7 +533,8 @@ async def handle_message(message: Message, bot: Bot):
         name = arg.split(maxsplit=1)[1].strip().lower()
         db.execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
         conn.commit()
-        await message.answer(f"Стикер «{name}» удалён, если он существовал.")
+        await save_catalog_to_channel(bot)
+        await message.answer(f"Стикер «{name}» удалён из каталога (архивная копия в канале сохранена).")
         return
 
     if action == "добавить":
@@ -342,7 +542,7 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer("Добавлять арты и песенки могут только администраторы.")
             return
         parts = arg.split(maxsplit=1)
-        if len(parts) < 2 or parts[0].lower() not in ("арт", "песню", "песня"):
+        if len(parts) < 2 or parts[0].lower() not in ("арт", "песню"):
             await message.answer("Формат: зунда добавить арт НАЗВАНИЕ или зунда добавить песню НАЗВАНИЕ. Ответь командой на фото/аудио.")
             return
         kind = "art" if parts[0].lower() == "арт" else "song"
@@ -365,13 +565,18 @@ async def handle_message(message: Message, bot: Bot):
         if not file_id:
             await message.answer("Не нашёл подходящий файл в сообщении, на которое ты ответил.")
             return
+        archive_msg_id = await archive_message_to_channel(bot, reply, f"{kind}:{name}")
         db.execute(
-            "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward) VALUES(?,?,?,?,?,?) "
-            "ON CONFLICT(kind,name) DO UPDATE SET file_id=excluded.file_id, owner_id=excluded.owner_id",
-            (kind, name, file_id, user_id, "Обычный", 5),
+            "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(kind,name) DO UPDATE SET "
+            "file_id=excluded.file_id, "
+            "owner_id=excluded.owner_id, "
+            "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
+            (kind, name, file_id, user_id, "Обычный", 5, archive_msg_id),
         )
         conn.commit()
-        await message.answer(f"✅ {'Арт' if kind == 'art' else 'Песня'} «{name}» добавлен(а) в библиотеку.")
+        await save_catalog_to_channel(bot)
+        await message.answer(f"✅ {'Арт' if kind == 'art' else 'Песня'} «{name}» добавлен(а) в библиотеку и облако.")
         return
 
     if action == "редкость":
@@ -391,6 +596,7 @@ async def handle_message(message: Message, bot: Bot):
         )
         conn.commit()
         if cur.rowcount:
+            await save_catalog_to_channel(bot)
             await message.answer(f"✅ Арту «{name}» назначена редкость «{rarity}». Награда: {reward} 🪙.")
         else:
             await message.answer("Арт с таким названием не найден.")
@@ -401,13 +607,17 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer("Удалять материалы из общей библиотеки могут только администраторы.")
             return
         parts = arg.split(maxsplit=1)
-        if len(parts) != 2 or parts[0].lower() not in ("арт", "песню", "песню", "песня"):
+        if len(parts) != 2 or parts[0].lower() not in ("арт", "песню"):
             await message.answer("Формат: зунда удалить арт НАЗВАНИЕ или зунда удалить песню НАЗВАНИЕ")
             return
         kind = "art" if parts[0].lower() == "арт" else "song"
         cur = db.execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
         conn.commit()
-        await message.answer("Материал удалён." if cur.rowcount else "Материал не найден.")
+        if cur.rowcount:
+            await save_catalog_to_channel(bot)
+            await message.answer("Материал удалён из каталога (архивная копия в канале сохранена).")
+        else:
+            await message.answer("Материал не найден.")
         return
 
     if action in ("реп", "репутация"):
@@ -434,16 +644,21 @@ async def handle_message(message: Message, bot: Bot):
 
 
 async def main():
+    global _bot_ref
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения.")
     init_db()
     bot = Bot(token=BOT_TOKEN)
+    _bot_ref = bot
+    await restore_catalog_from_channel(bot)
+
     dp = Dispatcher()
     dp.message.register(handle_message, F.text | F.caption)
     logging.info("Зундамон запущен. Администраторов: %s", len(ADMIN_IDS))
     try:
         await dp.start_polling(bot)
     finally:
+        _bot_ref = None
         await bot.session.close()
         conn.close()
 
