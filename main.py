@@ -1,6 +1,4 @@
 import asyncio
-import io
-import json
 import logging
 import os
 import random
@@ -9,7 +7,7 @@ from datetime import date
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.types import BufferedInputFile, Message
+from aiogram.types import Message
 
 logging.basicConfig(level=logging.INFO)
 
@@ -17,6 +15,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 STORAGE_CHANNEL_RAW = os.getenv("STORAGE_CHANNEL_ID", "").strip()
 STORAGE_CHANNEL_ID: int | None = None
@@ -25,9 +24,6 @@ if STORAGE_CHANNEL_RAW:
         STORAGE_CHANNEL_ID = int(STORAGE_CHANNEL_RAW)
     except ValueError:
         logging.warning("Некорректный STORAGE_CHANNEL_ID: %s", STORAGE_CHANNEL_RAW)
-
-CATALOG_FILENAME = "zundamon_catalog.json"
-CATALOG_CAPTION_PREFIX = "ZUNDAMON_CATALOG_V1"
 
 # Несколько администраторов: ADMIN_IDS=123456789,987654321
 # Для совместимости также поддерживается старый ADMIN_ID.
@@ -70,17 +66,148 @@ RARITY_CANONICAL = {
     "легендарная": "Легендарный",
 }
 
-conn = sqlite3.connect(DATABASE)
-conn.row_factory = sqlite3.Row
-db = conn.cursor()
+USE_POSTGRES = bool(DATABASE_URL)
+_pg_conn = None
+_sqlite_conn: sqlite3.Connection | None = None
+_bot_user_id: int | None = None
 
-# Синхронизация облачного каталога с сериализацией обновлений
-_catalog_lock = asyncio.Lock()
-_bot_ref: Bot | None = None
+
+def _normalize_pg_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def _get_pg_conn():
+    global _pg_conn
+    import psycopg
+    from psycopg.rows import dict_row
+
+    if _pg_conn is None or _pg_conn.closed:
+        _pg_conn = psycopg.connect(_normalize_pg_url(DATABASE_URL), row_factory=dict_row)
+    return _pg_conn
+
+
+def _get_sqlite_conn() -> sqlite3.Connection:
+    global _sqlite_conn
+    if _sqlite_conn is None:
+        _sqlite_conn = sqlite3.connect(DATABASE)
+        _sqlite_conn.row_factory = sqlite3.Row
+    return _sqlite_conn
+
+
+def _to_pg_sql(sql: str) -> str:
+    return sql.replace("?", "%s")
+
+
+def db_execute(sql: str, params: tuple[Any, ...] = ()):
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        try:
+            with pg.cursor() as cur:
+                cur.execute(_to_pg_sql(sql), params)
+                return cur.rowcount
+        except Exception:
+            pg.rollback()
+            raise
+    conn = _get_sqlite_conn()
+    cur = conn.execute(sql, params)
+    return cur.rowcount
+
+
+def db_fetchone(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        try:
+            with pg.cursor() as cur:
+                cur.execute(_to_pg_sql(sql), params)
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+        except Exception:
+            pg.rollback()
+            raise
+    conn = _get_sqlite_conn()
+    row = conn.execute(sql, params).fetchone()
+    return dict(row) if row is not None else None
+
+
+def db_fetchall(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        try:
+            with pg.cursor() as cur:
+                cur.execute(_to_pg_sql(sql), params)
+                rows = cur.fetchall()
+                return [dict(r) for r in rows]
+        except Exception:
+            pg.rollback()
+            raise
+    conn = _get_sqlite_conn()
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(r) for r in rows]
+
+
+def db_commit():
+    if USE_POSTGRES:
+        _get_pg_conn().commit()
+    else:
+        _get_sqlite_conn().commit()
+
+
+def db_close():
+    if _pg_conn is not None and not _pg_conn.closed:
+        _pg_conn.close()
+    if _sqlite_conn is not None:
+        _sqlite_conn.close()
 
 
 def init_db():
-    db.executescript("""
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        with pg.cursor() as cur:
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY,
+                username TEXT DEFAULT '',
+                coins INTEGER DEFAULT 0,
+                reputation INTEGER DEFAULT 0,
+                last_daily TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS media (
+                id SERIAL PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                owner_id BIGINT NOT NULL,
+                rarity TEXT DEFAULT 'Обычный',
+                reward INTEGER DEFAULT 5,
+                archive_message_id BIGINT DEFAULT 0,
+                UNIQUE(kind, name)
+            );
+            CREATE TABLE IF NOT EXISTS media_claims (
+                user_id BIGINT NOT NULL,
+                media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                PRIMARY KEY(user_id, media_id)
+            );
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS marriages (
+                user1 BIGINT NOT NULL,
+                user2 BIGINT NOT NULL,
+                PRIMARY KEY(user1, user2)
+            );
+            """)
+            cur.execute(
+                "ALTER TABLE media ADD COLUMN IF NOT EXISTS archive_message_id BIGINT DEFAULT 0"
+            )
+        pg.commit()
+        logging.info("База данных: Neon PostgreSQL (DATABASE_URL).")
+        return
+
+    conn = _get_sqlite_conn()
+    conn.executescript("""
     CREATE TABLE IF NOT EXISTS users (
         user_id INTEGER PRIMARY KEY,
         username TEXT DEFAULT '',
@@ -114,142 +241,69 @@ def init_db():
         PRIMARY KEY(user1, user2)
     );
     """)
-    columns = {row["name"] for row in db.execute("PRAGMA table_info(media)").fetchall()}
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(media)").fetchall()}
     if "rarity" not in columns:
-        db.execute("ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'")
+        conn.execute("ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'")
     if "reward" not in columns:
-        db.execute("ALTER TABLE media ADD COLUMN reward INTEGER DEFAULT 5")
+        conn.execute("ALTER TABLE media ADD COLUMN reward INTEGER DEFAULT 5")
     if "archive_message_id" not in columns:
-        db.execute("ALTER TABLE media ADD COLUMN archive_message_id INTEGER DEFAULT 0")
+        conn.execute("ALTER TABLE media ADD COLUMN archive_message_id INTEGER DEFAULT 0")
     conn.commit()
+    logging.info("База данных: локальный SQLite (%s).", DATABASE)
 
 
 def ensure_user(user_id: int, username: str = ""):
-    db.execute(
-        "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, ?)",
-        (user_id, username or ""),
-    )
+    if USE_POSTGRES:
+        db_execute(
+            "INSERT INTO users(user_id, username) VALUES(?, ?) ON CONFLICT(user_id) DO NOTHING",
+            (user_id, username or ""),
+        )
+    else:
+        db_execute(
+            "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, ?)",
+            (user_id, username or ""),
+        )
     if username:
-        db.execute("UPDATE users SET username=? WHERE user_id=?", (username, user_id))
-    conn.commit()
+        db_execute("UPDATE users SET username=? WHERE user_id=?", (username, user_id))
+    db_commit()
 
 
-def get_setting(key: str):
-    row = db.execute("SELECT value FROM bot_settings WHERE key=?", (key,)).fetchone()
+def get_setting(key: str) -> str | None:
+    row = db_fetchone("SELECT value FROM bot_settings WHERE key=?", (key,))
     return row["value"] if row else None
 
 
 def set_setting(key: str, value: str):
-    db.execute(
-        "INSERT INTO bot_settings(key,value) VALUES(?,?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-        (key, value),
-    )
-    conn.commit()
-
-
-def build_catalog_payload() -> dict[str, Any]:
-    media_rows = db.execute(
-        "SELECT id, kind, name, file_id, owner_id, rarity, reward, archive_message_id "
-        "FROM media ORDER BY id"
-    ).fetchall()
-
-    claim_rows = db.execute(
-        "SELECT mc.user_id, m.kind, m.name "
-        "FROM media_claims mc JOIN media m ON m.id = mc.media_id"
-    ).fetchall()
-    claims_map: dict[tuple[str, str], list[int]] = {}
-    for row in claim_rows:
-        key = (row["kind"], row["name"].lower())
-        claims_map.setdefault(key, []).append(int(row["user_id"]))
-
-    media_items = []
-    for row in media_rows:
-        key = (row["kind"], row["name"].lower())
-        media_items.append({
-            "kind": row["kind"],
-            "name": row["name"],
-            "file_id": row["file_id"],
-            "owner_id": int(row["owner_id"]),
-            "rarity": row["rarity"] or "Обычный",
-            "reward": int(row["reward"] if row["reward"] is not None else 5),
-            "archive_message_id": int(row["archive_message_id"] or 0),
-            "claimed_by": sorted(set(claims_map.get(key, []))),
-        })
-
-    sticker_rows = db.execute(
-        "SELECT key, value FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key"
-    ).fetchall()
-    stickers = {
-        row["key"].split(":", 1)[1]: row["value"]
-        for row in sticker_rows
-    }
-
-    return {
-        "version": 1,
-        "media": media_items,
-        "stickers": stickers,
-    }
-
-
-def apply_catalog_payload(payload: dict[str, Any]):
-    media_items = payload.get("media") or []
-    stickers = payload.get("stickers") or {}
-
-    for item in media_items:
-        kind = str(item.get("kind", "")).strip()
-        name = str(item.get("name", "")).strip()
-        file_id = str(item.get("file_id", "")).strip()
-        if not kind or not name or not file_id:
-            continue
-        owner_id = int(item.get("owner_id") or 0)
-        rarity = str(item.get("rarity") or "Обычный")
-        reward = int(item.get("reward") if item.get("reward") is not None else 5)
-        archive_msg_id = int(item.get("archive_message_id") or 0)
-
-        db.execute(
-            "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(kind, name) DO UPDATE SET "
-            "file_id=excluded.file_id, "
-            "owner_id=CASE WHEN excluded.owner_id != 0 THEN excluded.owner_id ELSE media.owner_id END, "
-            "rarity=excluded.rarity, "
-            "reward=excluded.reward, "
-            "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
-            (kind, name, file_id, owner_id, rarity, reward, archive_msg_id),
+    if USE_POSTGRES:
+        db_execute(
+            "INSERT INTO bot_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            (key, value),
         )
-        media_row = db.execute(
-            "SELECT id FROM media WHERE kind=? AND lower(name)=lower(?)",
-            (kind, name),
-        ).fetchone()
-        if media_row:
-            for uid in item.get("claimed_by") or []:
-                try:
-                    uid_int = int(uid)
-                except (TypeError, ValueError):
-                    continue
-                db.execute(
-                    "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, '')",
-                    (uid_int,),
-                )
-                db.execute(
-                    "INSERT OR IGNORE INTO media_claims(user_id, media_id) VALUES(?, ?)",
-                    (uid_int, media_row["id"]),
-                )
+    else:
+        db_execute(
+            "INSERT INTO bot_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+    db_commit()
 
-    for s_name, s_file_id in stickers.items():
-        if s_name and s_file_id:
-            db.execute(
-                "INSERT INTO bot_settings(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                ("sticker:" + str(s_name).lower(), str(s_file_id)),
-            )
 
-    conn.commit()
+async def is_storage_channel_valid(bot: Bot) -> bool:
+    global _bot_user_id
+    if not STORAGE_CHANNEL_ID:
+        return False
+    if _bot_user_id is None:
+        me = await bot.get_me()
+        _bot_user_id = me.id
+    if STORAGE_CHANNEL_ID == _bot_user_id or STORAGE_CHANNEL_ID > 0:
+        logging.warning("STORAGE_CHANNEL_ID=%s некорректен — архивирование в канал пропущено.", STORAGE_CHANNEL_ID)
+        return False
+    return True
 
 
 async def archive_message_to_channel(bot: Bot, source_message: Message, tag: str) -> int:
-    if not STORAGE_CHANNEL_ID:
+    if not await is_storage_channel_valid(bot):
         return 0
     try:
         copied = await bot.copy_message(
@@ -264,64 +318,8 @@ async def archive_message_to_channel(bot: Bot, source_message: Message, tag: str
         )
         return int(copied.message_id)
     except Exception:
-        logging.exception("Не удалось скопировать материал в STORAGE_CHANNEL_ID")
+        logging.exception("Не удалось скопировать материал в STORAGE_CHANNEL_ID=%s", STORAGE_CHANNEL_ID)
         return 0
-
-
-async def save_catalog_to_channel(bot: Bot):
-    if not STORAGE_CHANNEL_ID:
-        return
-    async with _catalog_lock:
-        try:
-            payload = build_catalog_payload()
-            raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            doc = BufferedInputFile(raw_bytes, filename=CATALOG_FILENAME)
-            sent = await bot.send_document(
-                chat_id=STORAGE_CHANNEL_ID,
-                document=doc,
-                caption=f"{CATALOG_CAPTION_PREFIX} | items={len(payload['media'])} | stickers={len(payload['stickers'])}",
-            )
-            await bot.pin_chat_message(
-                chat_id=STORAGE_CHANNEL_ID,
-                message_id=sent.message_id,
-                disable_notification=True,
-            )
-        except Exception:
-            logging.exception("Не удалось сохранить и закрепить %s в канале", CATALOG_FILENAME)
-
-
-async def restore_catalog_from_channel(bot: Bot):
-    if not STORAGE_CHANNEL_ID:
-        logging.info("STORAGE_CHANNEL_ID не задан — облачное восстановление отключено.")
-        return
-    async with _catalog_lock:
-        try:
-            chat = await bot.get_chat(STORAGE_CHANNEL_ID)
-            pinned = getattr(chat, "pinned_message", None)
-            if not pinned or not pinned.document:
-                logging.info("В канале хранилища нет закреплённого каталога %s.", CATALOG_FILENAME)
-                return
-            if pinned.document.file_name and pinned.document.file_name != CATALOG_FILENAME:
-                logging.warning("Закреплённый документ имеет имя %s, пропускаю.", pinned.document.file_name)
-                return
-            buf = io.BytesIO()
-            await bot.download(pinned.document, destination=buf)
-            buf.seek(0)
-            payload = json.loads(buf.read().decode("utf-8"))
-            if not isinstance(payload, dict):
-                return
-            apply_catalog_payload(payload)
-            logging.info(
-                "Каталог восстановлен из канала: артов/песен=%s, стикеров=%s",
-                len(payload.get("media") or []),
-                len(payload.get("stickers") or {}),
-            )
-        except Exception:
-            logging.exception("Не удалось восстановить каталог из STORAGE_CHANNEL_ID")
-
-
-def schedule_catalog_sync(bot: Bot):
-    asyncio.create_task(save_catalog_to_channel(bot))
 
 
 def parse_command(text: str):
@@ -359,37 +357,43 @@ async def get_gemini_answer(prompt: str) -> str:
 
 async def send_media(bot: Bot, message: Message, kind: str, name: str = ""):
     if name:
-        item = db.execute(
+        item = db_fetchone(
             "SELECT * FROM media WHERE kind=? AND lower(name)=lower(?)",
             (kind, name),
-        ).fetchone()
+        )
     else:
-        item = db.execute(
-            "SELECT * FROM media WHERE kind=? ORDER BY RANDOM() LIMIT 1",
+        order_sql = "RANDOM()"
+        item = db_fetchone(
+            f"SELECT * FROM media WHERE kind=? ORDER BY {order_sql} LIMIT 1",
             (kind,),
-        ).fetchone()
+        )
     if not item:
         await message.answer("Пока таких материалов нет в библиотеке.")
         return
     if kind == "art":
-        claimed = db.execute(
+        claimed = db_fetchone(
             "SELECT 1 FROM media_claims WHERE user_id=? AND media_id=?",
             (message.from_user.id, item["id"]),
-        ).fetchone()
+        )
         reward_text = ""
         if not claimed:
             ensure_user(message.from_user.id, message.from_user.username or "")
-            db.execute(
-                "INSERT OR IGNORE INTO media_claims(user_id,media_id) VALUES(?,?)",
-                (message.from_user.id, item["id"]),
-            )
-            db.execute(
+            if USE_POSTGRES:
+                db_execute(
+                    "INSERT INTO media_claims(user_id,media_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                    (message.from_user.id, item["id"]),
+                )
+            else:
+                db_execute(
+                    "INSERT OR IGNORE INTO media_claims(user_id,media_id) VALUES(?,?)",
+                    (message.from_user.id, item["id"]),
+                )
+            db_execute(
                 "UPDATE users SET coins=coins+? WHERE user_id=?",
                 (item["reward"], message.from_user.id),
             )
-            conn.commit()
+            db_commit()
             reward_text = f"\n🎁 Награда: +{item['reward']} зундамонет"
-            schedule_catalog_sync(bot)
         caption = f"🎨 {item['name']}\nРедкость: {item['rarity']}{reward_text}"
         await message.answer_photo(item["file_id"], caption=caption)
     else:
@@ -409,7 +413,7 @@ async def handle_message(message: Message, bot: Bot):
 
     if action in ("help", "помощь", "команды"):
         await message.answer(
-            "💚Зунда команды💚:\n"
+            "🐾 Команды Зундамона:\n"
             "зунда профиль — профиль\n"
             "зунда баланс — баланс\n"
             "зунда работа — заработать монеты\n"
@@ -433,7 +437,7 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     if action in ("профиль", "проф"):
-        row = db.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+        row = db_fetchone("SELECT * FROM users WHERE user_id=?", (user_id,))
         await message.answer(
             f"👤 Профиль {message.from_user.full_name}\n"
             f"🪙 Зундамонеты: {row['coins']}\n"
@@ -442,36 +446,36 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     if action in ("баланс", "монеты"):
-        row = db.execute("SELECT coins FROM users WHERE user_id=?", (user_id,)).fetchone()
+        row = db_fetchone("SELECT coins FROM users WHERE user_id=?", (user_id,))
         await message.answer(f"У тебя {row['coins']} 🪙 зундамонет.")
         return
 
     if action in ("работа", "ворк"):
         amount = random.randint(10, 40)
-        db.execute("UPDATE users SET coins=coins+? WHERE user_id=?", (amount, user_id))
-        conn.commit()
+        db_execute("UPDATE users SET coins=coins+? WHERE user_id=?", (amount, user_id))
+        db_commit()
         await message.answer(f"Ты поработал и получил {amount} 🪙!")
         return
 
     if action in ("дейли", "daily"):
         today = date.today().isoformat()
-        row = db.execute("SELECT last_daily FROM users WHERE user_id=?", (user_id,)).fetchone()
-        if row["last_daily"] == today:
+        row = db_fetchone("SELECT last_daily FROM users WHERE user_id=?", (user_id,))
+        if row and row["last_daily"] == today:
             await message.answer("Ты уже забирал ежедневную награду сегодня. Приходи завтра!")
             return
         amount = 50
-        db.execute(
+        db_execute(
             "UPDATE users SET coins=coins+?, last_daily=? WHERE user_id=?",
             (amount, today, user_id),
         )
-        conn.commit()
+        db_commit()
         await message.answer(f"Ежедневная награда: +{amount} 🪙!")
         return
 
     if action in ("топ", "топмонет"):
-        rows = db.execute(
+        rows = db_fetchall(
             "SELECT username,user_id,coins FROM users ORDER BY coins DESC LIMIT 10"
-        ).fetchall()
+        )
         lines = ["🏆 Топ богачей:"]
         for i, row in enumerate(rows, 1):
             name = ("@" + row["username"]) if row["username"] else f"ID {row['user_id']}"
@@ -503,7 +507,7 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     if action == "стикеры":
-        rows = db.execute("SELECT key FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key").fetchall()
+        rows = db_fetchall("SELECT key FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key")
         names = [row["key"].split(":", 1)[1] for row in rows]
         await message.answer("Сохранённые стикеры:\n" + ("\n".join(names) if names else "Пока нет."))
         return
@@ -522,8 +526,7 @@ async def handle_message(message: Message, bot: Bot):
         sticker_name = arg.lower()
         set_setting("sticker:" + sticker_name, reply.sticker.file_id)
         await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
-        await save_catalog_to_channel(bot)
-        await message.answer(f"✅ Стикер «{arg}» сохранён и заархивирован! Вызов: зунда {arg}")
+        await message.answer(f"✅ Стикер «{arg}» сохранён в Neon! Вызов: зунда {arg}")
         return
 
     if action == "удалить" and arg.lower().startswith("стикер "):
@@ -531,10 +534,9 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer("Эта команда доступна только администраторам.")
             return
         name = arg.split(maxsplit=1)[1].strip().lower()
-        db.execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
-        conn.commit()
-        await save_catalog_to_channel(bot)
-        await message.answer(f"Стикер «{name}» удалён из каталога (архивная копия в канале сохранена).")
+        db_execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
+        db_commit()
+        await message.answer(f"Стикер «{name}» удалён из базы (если он существовал).")
         return
 
     if action == "добавить":
@@ -566,17 +568,26 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer("Не нашёл подходящий файл в сообщении, на которое ты ответил.")
             return
         archive_msg_id = await archive_message_to_channel(bot, reply, f"{kind}:{name}")
-        db.execute(
-            "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
-            "ON CONFLICT(kind,name) DO UPDATE SET "
-            "file_id=excluded.file_id, "
-            "owner_id=excluded.owner_id, "
-            "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
-            (kind, name, file_id, user_id, "Обычный", 5, archive_msg_id),
-        )
-        conn.commit()
-        await save_catalog_to_channel(bot)
-        await message.answer(f"✅ {'Арт' if kind == 'art' else 'Песня'} «{name}» добавлен(а) в библиотеку и облако.")
+        if USE_POSTGRES:
+            db_execute(
+                "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(kind,name) DO UPDATE SET "
+                "file_id=EXCLUDED.file_id, "
+                "owner_id=EXCLUDED.owner_id, "
+                "archive_message_id=CASE WHEN EXCLUDED.archive_message_id != 0 THEN EXCLUDED.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, user_id, "Обычный", 5, archive_msg_id),
+            )
+        else:
+            db_execute(
+                "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(kind,name) DO UPDATE SET "
+                "file_id=excluded.file_id, "
+                "owner_id=excluded.owner_id, "
+                "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, user_id, "Обычный", 5, archive_msg_id),
+            )
+        db_commit()
+        await message.answer(f"✅ {'Арт' if kind == 'art' else 'Песня'} «{name}» добавлен(а) в Neon.")
         return
 
     if action == "редкость":
@@ -590,13 +601,12 @@ async def handle_message(message: Message, bot: Bot):
         name, rarity_key = parts[0], parts[1].lower()
         rarity = RARITY_CANONICAL[rarity_key]
         reward = RARITIES[rarity_key]
-        cur = db.execute(
+        rowcount = db_execute(
             "UPDATE media SET rarity=?, reward=? WHERE kind='art' AND lower(name)=lower(?)",
             (rarity, reward, name),
         )
-        conn.commit()
-        if cur.rowcount:
-            await save_catalog_to_channel(bot)
+        db_commit()
+        if rowcount:
             await message.answer(f"✅ Арту «{name}» назначена редкость «{rarity}». Награда: {reward} 🪙.")
         else:
             await message.answer("Арт с таким названием не найден.")
@@ -611,13 +621,9 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer("Формат: зунда удалить арт НАЗВАНИЕ или зунда удалить песню НАЗВАНИЕ")
             return
         kind = "art" if parts[0].lower() == "арт" else "song"
-        cur = db.execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
-        conn.commit()
-        if cur.rowcount:
-            await save_catalog_to_channel(bot)
-            await message.answer("Материал удалён из каталога (архивная копия в канале сохранена).")
-        else:
-            await message.answer("Материал не найден.")
+        rowcount = db_execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
+        db_commit()
+        await message.answer("Материал удалён." if rowcount else "Материал не найден.")
         return
 
     if action in ("реп", "репутация"):
@@ -629,8 +635,8 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer("Нельзя повышать репутацию самому себе.")
             return
         ensure_user(target_id, message.reply_to_message.from_user.username or "")
-        db.execute("UPDATE users SET reputation=reputation+1 WHERE user_id=?", (target_id,))
-        conn.commit()
+        db_execute("UPDATE users SET reputation=reputation+1 WHERE user_id=?", (target_id,))
+        db_commit()
         await message.answer("⭐ Ты повысил репутацию этому пользователю!")
         return
 
@@ -644,24 +650,24 @@ async def handle_message(message: Message, bot: Bot):
 
 
 async def main():
-    global _bot_ref
+    global _bot_user_id
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения.")
     init_db()
     bot = Bot(token=BOT_TOKEN)
-    _bot_ref = bot
-    await restore_catalog_from_channel(bot)
+    me = await bot.get_me()
+    _bot_user_id = me.id
+    logging.info("Бот @%s (ID %s) запущен. Админов: %s", me.username, me.id, len(ADMIN_IDS))
 
     dp = Dispatcher()
     dp.message.register(handle_message, F.text | F.caption)
-    logging.info("Зундамон запущен. Администраторов: %s", len(ADMIN_IDS))
     try:
         await dp.start_polling(bot)
     finally:
-        _bot_ref = None
         await bot.session.close()
-        conn.close()
+        db_close()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
