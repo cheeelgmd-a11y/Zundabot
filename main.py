@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import random
@@ -16,6 +17,14 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+# Yandex Object Storage (S3-совместимое облако)
+YC_BUCKET = os.getenv("YC_BUCKET", "").strip()
+YC_ACCESS_KEY = os.getenv("YC_ACCESS_KEY", "").strip()
+YC_SECRET_KEY = os.getenv("YC_SECRET_KEY", "").strip()
+YC_ENDPOINT = os.getenv("YC_ENDPOINT", "https://storage.yandexcloud.net").strip()
+YC_REGION = os.getenv("YC_REGION", "ru-central1").strip()
+YC_CATALOG_KEY = os.getenv("YC_CATALOG_KEY", "zundamon/catalog.json").strip()
 
 STORAGE_CHANNEL_RAW = os.getenv("STORAGE_CHANNEL_ID", "").strip()
 STORAGE_CHANNEL_ID: int | None = None
@@ -70,6 +79,31 @@ USE_POSTGRES = bool(DATABASE_URL)
 _pg_conn = None
 _sqlite_conn: sqlite3.Connection | None = None
 _bot_user_id: int | None = None
+_s3_client = None
+_s3_lock = asyncio.Lock()
+
+
+def yc_enabled() -> bool:
+    return bool(YC_BUCKET and YC_ACCESS_KEY and YC_SECRET_KEY)
+
+
+def get_s3_client():
+    global _s3_client
+    if not yc_enabled():
+        return None
+    if _s3_client is None:
+        import boto3
+        from botocore.config import Config
+
+        _s3_client = boto3.client(
+            "s3",
+            endpoint_url=YC_ENDPOINT,
+            region_name=YC_REGION,
+            aws_access_key_id=YC_ACCESS_KEY,
+            aws_secret_access_key=YC_SECRET_KEY,
+            config=Config(signature_version="s3v4"),
+        )
+    return _s3_client
 
 
 def _normalize_pg_url(url: str) -> str:
@@ -203,7 +237,7 @@ def init_db():
                 "ALTER TABLE media ADD COLUMN IF NOT EXISTS archive_message_id BIGINT DEFAULT 0"
             )
         pg.commit()
-        logging.info("База данных: Neon PostgreSQL (DATABASE_URL).")
+        logging.info("База данных: PostgreSQL (DATABASE_URL).")
         return
 
     conn = _get_sqlite_conn()
@@ -287,6 +321,185 @@ def set_setting(key: str, value: str):
             (key, value),
         )
     db_commit()
+
+
+def build_yc_payload() -> dict[str, Any]:
+    media_rows = db_fetchall(
+        "SELECT id, kind, name, file_id, owner_id, rarity, reward, archive_message_id "
+        "FROM media ORDER BY id"
+    )
+    claim_rows = db_fetchall(
+        "SELECT mc.user_id, m.kind, m.name "
+        "FROM media_claims mc JOIN media m ON m.id = mc.media_id"
+    )
+    claims_map: dict[tuple[str, str], list[int]] = {}
+    for row in claim_rows:
+        key = (row["kind"], row["name"].lower())
+        claims_map.setdefault(key, []).append(int(row["user_id"]))
+
+    media_items = []
+    for row in media_rows:
+        key = (row["kind"], row["name"].lower())
+        media_items.append({
+            "kind": row["kind"],
+            "name": row["name"],
+            "file_id": row["file_id"],
+            "owner_id": int(row["owner_id"]),
+            "rarity": row["rarity"] or "Обычный",
+            "reward": int(row["reward"] if row["reward"] is not None else 5),
+            "archive_message_id": int(row["archive_message_id"] or 0),
+            "claimed_by": sorted(set(claims_map.get(key, []))),
+        })
+
+    sticker_rows = db_fetchall(
+        "SELECT key, value FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key"
+    )
+    stickers = {
+        row["key"].split(":", 1)[1]: row["value"]
+        for row in sticker_rows
+    }
+
+    return {
+        "version": 1,
+        "media": media_items,
+        "stickers": stickers,
+    }
+
+
+def apply_yc_payload(payload: dict[str, Any]):
+    media_items = payload.get("media") or []
+    stickers = payload.get("stickers") or {}
+
+    for item in media_items:
+        kind = str(item.get("kind", "")).strip()
+        name = str(item.get("name", "")).strip()
+        file_id = str(item.get("file_id", "")).strip()
+        if not kind or not name or not file_id:
+            continue
+        owner_id = int(item.get("owner_id") or 0)
+        rarity = str(item.get("rarity") or "Обычный")
+        reward = int(item.get("reward") if item.get("reward") is not None else 5)
+        archive_msg_id = int(item.get("archive_message_id") or 0)
+
+        if USE_POSTGRES:
+            db_execute(
+                "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, name) DO UPDATE SET "
+                "file_id=EXCLUDED.file_id, "
+                "owner_id=CASE WHEN EXCLUDED.owner_id != 0 THEN EXCLUDED.owner_id ELSE media.owner_id END, "
+                "rarity=EXCLUDED.rarity, "
+                "reward=EXCLUDED.reward, "
+                "archive_message_id=CASE WHEN EXCLUDED.archive_message_id != 0 THEN EXCLUDED.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, owner_id, rarity, reward, archive_msg_id),
+            )
+        else:
+            db_execute(
+                "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, name) DO UPDATE SET "
+                "file_id=excluded.file_id, "
+                "owner_id=CASE WHEN excluded.owner_id != 0 THEN excluded.owner_id ELSE media.owner_id END, "
+                "rarity=excluded.rarity, "
+                "reward=excluded.reward, "
+                "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, owner_id, rarity, reward, archive_msg_id),
+            )
+
+        media_row = db_fetchone(
+            "SELECT id FROM media WHERE kind=? AND lower(name)=lower(?)",
+            (kind, name),
+        )
+        if media_row:
+            for uid in item.get("claimed_by") or []:
+                try:
+                    uid_int = int(uid)
+                except (TypeError, ValueError):
+                    continue
+                ensure_user(uid_int, "")
+                if USE_POSTGRES:
+                    db_execute(
+                        "INSERT INTO media_claims(user_id, media_id) VALUES(?, ?) ON CONFLICT DO NOTHING",
+                        (uid_int, media_row["id"]),
+                    )
+                else:
+                    db_execute(
+                        "INSERT OR IGNORE INTO media_claims(user_id, media_id) VALUES(?, ?)",
+                        (uid_int, media_row["id"]),
+                    )
+
+    for s_name, s_file_id in stickers.items():
+        if s_name and s_file_id:
+            set_setting("sticker:" + str(s_name).lower(), str(s_file_id))
+
+    db_commit()
+
+
+def _yc_upload_sync(raw_bytes: bytes):
+    client = get_s3_client()
+    if client is None:
+        return
+    client.put_object(
+        Bucket=YC_BUCKET,
+        Key=YC_CATALOG_KEY,
+        Body=raw_bytes,
+        ContentType="application/json; charset=utf-8",
+    )
+
+
+def _yc_download_sync() -> dict[str, Any] | None:
+    client = get_s3_client()
+    if client is None:
+        return None
+    from botocore.exceptions import ClientError
+
+    try:
+        resp = client.get_object(Bucket=YC_BUCKET, Key=YC_CATALOG_KEY)
+        body = resp["Body"].read().decode("utf-8")
+        data = json.loads(body)
+        return data if isinstance(data, dict) else None
+    except ClientError as exc:
+        code = (exc.response or {}).get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404"):
+            return None
+        raise
+
+
+async def save_catalog_to_yc():
+    if not yc_enabled():
+        return
+    async with _s3_lock:
+        try:
+            payload = build_yc_payload()
+            raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+            await asyncio.to_thread(_yc_upload_sync, raw_bytes)
+        except Exception:
+            logging.exception("Не удалось сохранить каталог в Yandex Object Storage (%s/%s)", YC_BUCKET, YC_CATALOG_KEY)
+
+
+async def restore_catalog_from_yc():
+    if not yc_enabled():
+        logging.info("Yandex Object Storage не настроен (нужны YC_BUCKET, YC_ACCESS_KEY, YC_SECRET_KEY).")
+        return
+    async with _s3_lock:
+        try:
+            payload = await asyncio.to_thread(_yc_download_sync)
+            if not payload:
+                logging.info("В Yandex Object Storage пока нет каталога %s.", YC_CATALOG_KEY)
+                return
+            apply_yc_payload(payload)
+            logging.info(
+                "Каталог восстановлен из Yandex Object Storage: медиа=%s, стикеров=%s",
+                len(payload.get("media") or []),
+                len(payload.get("stickers") or {}),
+            )
+        except Exception:
+            logging.exception("Не удалось восстановить каталог из Yandex Object Storage (%s/%s)", YC_BUCKET, YC_CATALOG_KEY)
+
+
+def schedule_yc_sync():
+    if yc_enabled():
+        asyncio.create_task(save_catalog_to_yc())
 
 
 async def is_storage_channel_valid(bot: Bot) -> bool:
@@ -400,6 +613,7 @@ async def send_media(
                 )
                 db_commit()
                 reward_text = f"\n🎁 Награда: +{item['reward']} зундамонет"
+                schedule_yc_sync()
         caption = f"🎨 {item['name']}\nРедкость: {item['rarity']}{reward_text}"
         await message.answer_photo(item["file_id"], caption=caption)
     else:
@@ -533,7 +747,8 @@ async def handle_message(message: Message, bot: Bot):
         sticker_name = arg.lower()
         set_setting("sticker:" + sticker_name, reply.sticker.file_id)
         await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
-        await message.answer(f"✅ Стикер «{arg}» сохранён в Neon! Вызов: зунда {arg}")
+        await save_catalog_to_yc()
+        await message.answer(f"✅ Стикер «{arg}» сохранён в облаке! Вызов: зунда {arg}")
         return
 
     if action == "удалить" and arg.lower().startswith("стикер "):
@@ -543,7 +758,8 @@ async def handle_message(message: Message, bot: Bot):
         name = arg.split(maxsplit=1)[1].strip().lower()
         db_execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
         db_commit()
-        await message.answer(f"Стикер «{name}» удалён из базы (если он существовал).")
+        await save_catalog_to_yc()
+        await message.answer(f"Стикер «{name}» удалён из каталога (если он существовал).")
         return
 
     if action == "добавить":
@@ -612,14 +828,17 @@ async def handle_message(message: Message, bot: Bot):
                 (kind, name, file_id, user_id, rarity, reward, archive_msg_id),
             )
         db_commit()
-        cloud_note = " и в облачный канал" if archive_msg_id else ""
+        await save_catalog_to_yc()
+        cloud_note = " и в Yandex Object Storage" if yc_enabled() else ""
+        if archive_msg_id:
+            cloud_note += " + архив в ТГ"
         if kind == "art":
             await message.answer(
-                f"✅ Арт «{name}» добавлен в Neon{cloud_note} "
+                f"✅ Арт «{name}» добавлен{cloud_note} "
                 f"(редкость: {rarity}, награда: {reward} 🪙)."
             )
         else:
-            await message.answer(f"✅ Песня «{name}» добавлена в Neon{cloud_note}.")
+            await message.answer(f"✅ Песня «{name}» добавлена{cloud_note}.")
         return
 
     if action == "редкость":
@@ -639,6 +858,7 @@ async def handle_message(message: Message, bot: Bot):
         )
         db_commit()
         if rowcount:
+            await save_catalog_to_yc()
             await message.answer(f"✅ Арту «{name}» назначена редкость «{rarity}». Награда: {reward} 🪙.")
         else:
             await message.answer("Арт с таким названием не найден.")
@@ -655,7 +875,11 @@ async def handle_message(message: Message, bot: Bot):
         kind = "art" if parts[0].lower() == "арт" else "song"
         rowcount = db_execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
         db_commit()
-        await message.answer("Материал удалён." if rowcount else "Материал не найден.")
+        if rowcount:
+            await save_catalog_to_yc()
+            await message.answer("Материал удалён.")
+        else:
+            await message.answer("Материал не найден.")
         return
 
     if action in ("реп", "репутация"):
@@ -686,6 +910,8 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения.")
     init_db()
+    await restore_catalog_from_yc()
+
     bot = Bot(token=BOT_TOKEN)
     me = await bot.get_me()
     _bot_user_id = me.id
@@ -702,5 +928,6 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
