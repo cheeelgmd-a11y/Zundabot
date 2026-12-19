@@ -409,7 +409,7 @@ async def handle_message(message: Message, bot: Bot):
 
     if action in ("help", "помощь", "команды"):
         await message.answer(
-            "🐾 Команды Зундамона:\n"
+            "💚Зунда команды💚:\n"
             "зунда профиль — профиль\n"
             "зунда баланс — баланс\n"
             "зунда работа — заработать монеты\n"
