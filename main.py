@@ -1,466 +1,1198 @@
 import asyncio
-import hmac
+import json
 import logging
 import os
 import random
-import secrets
+import re
 import sqlite3
-import time
-from html import escape
+from datetime import date
+from typing import Any
 
 import aiohttp
-from aiohttp import web
-from aiogram import Bot, Dispatcher
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, Update
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message
+from aiogram.utils.backoff import BackoffConfig
+
+logging.basicConfig(level=logging.INFO)
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+# Яндекс Диск (REST API)
+YANDEX_DISK_TOKEN = os.getenv("YANDEX_DISK_TOKEN", "").strip()
+YANDEX_DISK_PATH = os.getenv("YANDEX_DISK_PATH", "app:/zundamon/catalog.json").strip()
+YANDEX_DISK_API = "https://cloud-api.yandex.net/v1/disk/resources"
+
+STORAGE_CHANNEL_RAW = os.getenv("STORAGE_CHANNEL_ID", "").strip()
+STORAGE_CHANNEL_ID: int | None = None
+if STORAGE_CHANNEL_RAW:
+    try:
+        STORAGE_CHANNEL_ID = int(STORAGE_CHANNEL_RAW)
+    except ValueError:
+        logging.warning("Некорректный STORAGE_CHANNEL_ID: %s", STORAGE_CHANNEL_RAW)
+
+# Несколько администраторов: ADMIN_IDS=123456789,987654321
+# Для совместимости также поддерживается старый ADMIN_ID.
+ADMIN_IDS = {
+    int(value.strip())
+    for value in os.getenv("ADMIN_IDS", "").split(",")
+    if value.strip().isdigit()
+}
+legacy_admin_id = os.getenv("ADMIN_ID", "").strip()
+if legacy_admin_id.isdigit() and int(legacy_admin_id) > 0:
+    ADMIN_IDS.add(int(legacy_admin_id))
 
 
-# ============================================================
-# НАСТРОЙКИ
-# ============================================================
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-DB_PATH = os.getenv("DB_PATH", "ankomon.db")
-
-# Render передаёт эти переменные для Web Service.
-PORT = int(os.getenv("PORT", "10000"))
-RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
-WEBHOOK_PATH = "/webhook"
-WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET") or secrets.token_urlsafe(32)
-
-# Как часто Анкомон может сама вступать в разговор в группе.
-AMBIENT_REPLY_CHANCE = float(os.getenv("AMBIENT_REPLY_CHANCE", "0.10"))
-CHAT_COOLDOWN = int(os.getenv("CHAT_COOLDOWN", "8"))
-HISTORY_LIMIT = int(os.getenv("HISTORY_LIMIT", "18"))
-MAX_REPLY_LENGTH = 3500
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
 
 
-# ============================================================
-# ЛИЧНОСТЬ АНКОМОН
-# ============================================================
-
-SYSTEM_PROMPT = """
-Тебя зовут Анкомон.
-
-Ты — девушка с живым характером, дружелюбная, общительная,
-немного игривая и эмоциональная.
-
-Ты не должна звучать как бездушный робот или служба поддержки.
-Общайся естественно, как обычная участница компании друзей.
-
-Твои особенности:
-- Ты умеешь поддерживать разговор.
-- Можешь шутить, подшучивать и слегка подкалывать.
-- Проявляешь интерес к людям и их историям.
-- Не отвечаешь всегда одинаково.
-- Не повторяешь постоянно приветствия.
-- Умеешь задавать встречные вопросы.
-- Можешь сама поддержать интересную тему.
-- Не пытаешься отвечать на каждое сообщение подряд.
-- Не выдумываешь факты о себе и людях.
-- Если чего-то не знаешь, честно говоришь об этом.
-- Не называешь себя ChatGPT или искусственным интеллектом,
-  если тебя об этом прямо не спрашивают.
-
-В группах веди себя как полноценная участница беседы.
-Не перетягивай всё внимание на себя.
-Уважай собеседников и не переходи границы.
-
-Пиши преимущественно по-русски, если собеседники
-не перешли на другой язык.
-
-Отвечай естественно и обычно достаточно коротко.
-"""
+def zunda_text(text: str) -> str:
+    cleaned = re.sub(r"(?<!\.)\.(?=\s|$|\n)", "", text)
+    lines = [line.rstrip() for line in cleaned.splitlines()]
+    return "\n".join(lines).strip()
 
 
-# ============================================================
-# ПРОВЕРКА НАСТРОЕК
-# ============================================================
+RARITIES = {
+    "обычный": 5,
+    "обычная": 5,
+    "необычный": 10,
+    "необычная": 10,
+    "редкий": 25,
+    "редкая": 25,
+    "эпический": 50,
+    "эпическая": 50,
+    "легендарный": 100,
+    "легендарная": 100,
+}
+RARITY_CANONICAL = {
+    "обычный": "Обычный",
+    "обычная": "Обычный",
+    "необычный": "Необычный",
+    "необычная": "Необычный",
+    "редкий": "Редкий",
+    "редкая": "Редкий",
+    "эпический": "Эпический",
+    "эпическая": "Эпический",
+    "легендарный": "Легендарный",
+    "легендарная": "Легендарный",
+}
 
-if not BOT_TOKEN:
-    raise RuntimeError("Не задан BOT_TOKEN")
-
-if not GEMINI_API_KEY:
-    raise RuntimeError("Не задан GEMINI_API_KEY")
-
-if not RENDER_EXTERNAL_URL:
-    raise RuntimeError("Не задан RENDER_EXTERNAL_URL. Запускай этот файл как Render Web Service.")
-
-if not 0 <= AMBIENT_REPLY_CHANCE <= 1:
-    raise RuntimeError("AMBIENT_REPLY_CHANCE должен быть от 0 до 1")
-
-
-# ============================================================
-# БАЗА ДАННЫХ
-# ============================================================
-
-db = sqlite3.connect(DB_PATH)
-db.execute("""
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id INTEGER NOT NULL,
-    role TEXT NOT NULL,
-    content TEXT NOT NULL,
-    created_at REAL NOT NULL
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS chat_settings (
-    chat_id INTEGER PRIMARY KEY,
-    enabled INTEGER NOT NULL DEFAULT 1
-)
-""")
-db.commit()
+USE_POSTGRES = bool(DATABASE_URL)
+_pg_conn = None
+_sqlite_conn: sqlite3.Connection | None = None
+_bot_user_id: int | None = None
+_yd_lock = asyncio.Lock()
+_ai_chat_locks: dict[int, asyncio.Lock] = {}
 
 
-def is_chat_enabled(chat_id: int) -> bool:
-    row = db.execute(
-        "SELECT enabled FROM chat_settings WHERE chat_id = ?",
-        (chat_id,)
-    ).fetchone()
-    return True if row is None else bool(row[0])
+def get_ai_chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = _ai_chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ai_chat_locks[chat_id] = lock
+    return lock
 
 
-def set_chat_enabled(chat_id: int, enabled: bool):
-    db.execute(
-        """
-        INSERT INTO chat_settings (chat_id, enabled)
-        VALUES (?, ?)
-        ON CONFLICT(chat_id)
-        DO UPDATE SET enabled = excluded.enabled
-        """,
-        (chat_id, int(enabled))
-    )
-    db.commit()
+def yd_enabled() -> bool:
+    return bool(YANDEX_DISK_TOKEN and YANDEX_DISK_PATH)
 
 
-def save_message(chat_id: int, role: str, content: str):
-    db.execute(
-        """
-        INSERT INTO messages (chat_id, role, content, created_at)
-        VALUES (?, ?, ?, ?)
-        """,
-        (chat_id, role, content, time.time())
-    )
-    db.execute(
-        """
-        DELETE FROM messages
-        WHERE chat_id = ?
-        AND id NOT IN (
-            SELECT id FROM messages
-            WHERE chat_id = ?
-            ORDER BY id DESC
-            LIMIT ?
+def _yd_headers() -> dict[str, str]:
+    return {"Authorization": f"OAuth {YANDEX_DISK_TOKEN}"}
+
+
+def _normalize_pg_url(url: str) -> str:
+    if url.startswith("postgres://"):
+        return "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+def _get_pg_conn():
+    global _pg_conn
+    import psycopg
+    from psycopg.rows import dict_row
+
+    if _pg_conn is None or _pg_conn.closed:
+        _pg_conn = psycopg.connect(_normalize_pg_url(DATABASE_URL), row_factory=dict_row)
+    return _pg_conn
+
+
+def _get_sqlite_conn() -> sqlite3.Connection:
+    global _sqlite_conn
+    if _sqlite_conn is None:
+        _sqlite_conn = sqlite3.connect(DATABASE)
+        _sqlite_conn.row_factory = sqlite3.Row
+    return _sqlite_conn
+
+
+def _to_pg_sql(sql: str) -> str:
+    return sql.replace("?", "%s")
+
+
+def db_execute(sql: str, params: tuple[Any, ...] = ()):
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        try:
+            with pg.cursor() as cur:
+                cur.execute(_to_pg_sql(sql), params)
+                return cur.rowcount
+        except Exception:
+            pg.rollback()
+            raise
+    conn = _get_sqlite_conn()
+    cur = conn.execute(sql, params)
+    return cur.rowcount
+
+
+def db_fetchone(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        try:
+            with pg.cursor() as cur:
+                cur.execute(_to_pg_sql(sql), params)
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+        except Exception:
+            pg.rollback()
+            raise
+    conn = _get_sqlite_conn()
+    row = conn.execute(sql, params).fetchone()
+    return dict(row) if row is not None else None
+
+
+def db_fetchall(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        try:
+            with pg.cursor() as cur:
+                cur.execute(_to_pg_sql(sql), params)
+                rows = cur.fetchall()
+                return [dict(r) for r in rows]
+        except Exception:
+            pg.rollback()
+            raise
+    conn = _get_sqlite_conn()
+    rows = conn.execute(sql, params).fetchall()
+    return [dict(row) for row in rows]
+
+
+def db_commit():
+    if USE_POSTGRES:
+        _get_pg_conn().commit()
+    else:
+        _get_sqlite_conn().commit()
+
+
+def db_close():
+    if _pg_conn is not None and not _pg_conn.closed:
+        _pg_conn.close()
+    if _sqlite_conn is not None:
+        _sqlite_conn.close()
+
+
+def init_db():
+    if USE_POSTGRES:
+        pg = _get_pg_conn()
+        with pg.cursor() as cur:
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id BIGINT PRIMARY KEY,
+                username TEXT DEFAULT '',
+                coins INTEGER DEFAULT 0,
+                reputation INTEGER DEFAULT 0,
+                last_daily TEXT DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS media (
+                id SERIAL PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                file_id TEXT NOT NULL,
+                owner_id BIGINT NOT NULL,
+                rarity TEXT DEFAULT 'Обычный',
+                reward INTEGER DEFAULT 5,
+                archive_message_id BIGINT DEFAULT 0,
+                UNIQUE(kind, name)
+            );
+            CREATE TABLE IF NOT EXISTS media_claims (
+                user_id BIGINT NOT NULL,
+                media_id INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+                PRIMARY KEY(user_id, media_id)
+            );
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS marriages (
+                user1 BIGINT NOT NULL,
+                user2 BIGINT NOT NULL,
+                PRIMARY KEY(user1, user2)
+            );
+            CREATE TABLE IF NOT EXISTS ai_chat_history (
+                id BIGSERIAL PRIMARY KEY,
+                chat_id BIGINT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat_id_id
+                ON ai_chat_history(chat_id, id DESC);
+            """)
+            cur.execute(
+                "ALTER TABLE media ADD COLUMN IF NOT EXISTS archive_message_id BIGINT DEFAULT 0"
+            )
+        pg.commit()
+        logging.info("База данных: PostgreSQL (DATABASE_URL)")
+        return
+
+    conn = _get_sqlite_conn()
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT DEFAULT '',
+        coins INTEGER DEFAULT 0,
+        reputation INTEGER DEFAULT 0,
+        last_daily TEXT DEFAULT ''
+    );
+    CREATE TABLE IF NOT EXISTS media (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        file_id TEXT NOT NULL,
+        owner_id INTEGER NOT NULL,
+        rarity TEXT DEFAULT 'Обычный',
+        reward INTEGER DEFAULT 5,
+        archive_message_id INTEGER DEFAULT 0,
+        UNIQUE(kind, name)
+    );
+    CREATE TABLE IF NOT EXISTS media_claims (
+        user_id INTEGER NOT NULL,
+        media_id INTEGER NOT NULL,
+        PRIMARY KEY(user_id, media_id)
+    );
+    CREATE TABLE IF NOT EXISTS bot_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS marriages (
+        user1 INTEGER NOT NULL,
+        user2 INTEGER NOT NULL,
+        PRIMARY KEY(user1, user2)
+    );
+    CREATE TABLE IF NOT EXISTS ai_chat_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat_id_id
+        ON ai_chat_history(chat_id, id DESC);
+    """)
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(media)").fetchall()}
+    if "rarity" not in columns:
+        conn.execute("ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'")
+    if "reward" not in columns:
+        conn.execute("ALTER TABLE media ADD COLUMN reward INTEGER DEFAULT 5")
+    if "archive_message_id" not in columns:
+        conn.execute("ALTER TABLE media ADD COLUMN archive_message_id INTEGER DEFAULT 0")
+    conn.commit()
+    logging.info("База данных: локальный SQLite (%s)", DATABASE)
+
+
+def ensure_user(user_id: int, username: str = ""):
+    if USE_POSTGRES:
+        db_execute(
+            "INSERT INTO users(user_id, username) VALUES(?, ?) ON CONFLICT(user_id) DO NOTHING",
+            (user_id, username or ""),
         )
-        """,
-        (chat_id, chat_id, HISTORY_LIMIT)
+    else:
+        db_execute(
+            "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, ?)",
+            (user_id, username or ""),
+        )
+    if username:
+        db_execute("UPDATE users SET username=? WHERE user_id=?", (username, user_id))
+    db_commit()
+
+
+def get_setting(key: str) -> str | None:
+    row = db_fetchone("SELECT value FROM bot_settings WHERE key=?", (key,))
+    return row["value"] if row else None
+
+
+def set_setting(key: str, value: str):
+    if USE_POSTGRES:
+        db_execute(
+            "INSERT INTO bot_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            (key, value),
+        )
+    else:
+        db_execute(
+            "INSERT INTO bot_settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+    db_commit()
+
+
+def build_disk_payload() -> dict[str, Any]:
+    media_rows = db_fetchall(
+        "SELECT id, kind, name, file_id, owner_id, rarity, reward, archive_message_id "
+        "FROM media ORDER BY id"
     )
-    db.commit()
+    claim_rows = db_fetchall(
+        "SELECT mc.user_id, m.kind, m.name "
+        "FROM media_claims mc JOIN media m ON m.id = mc.media_id"
+    )
+    claims_map: dict[tuple[str, str], list[int]] = {}
+    for row in claim_rows:
+        key = (row["kind"], row["name"].lower())
+        claims_map.setdefault(key, []).append(int(row["user_id"]))
+
+    media_items = []
+    for row in media_rows:
+        key = (row["kind"], row["name"].lower())
+        media_items.append({
+            "kind": row["kind"],
+            "name": row["name"],
+            "file_id": row["file_id"],
+            "owner_id": int(row["owner_id"]),
+            "rarity": row["rarity"] or "Обычный",
+            "reward": int(row["reward"] if row["reward"] is not None else 5),
+            "archive_message_id": int(row["archive_message_id"] or 0),
+            "claimed_by": sorted(set(claims_map.get(key, []))),
+        })
+
+    sticker_rows = db_fetchall(
+        "SELECT key, value FROM bot_settings WHERE key LIKE ? ORDER BY key",
+        ("sticker:%",),
+    )
+    stickers = {
+        row["key"].split(":", 1)[1]: row["value"]
+        for row in sticker_rows
+    }
+
+    return {
+        "version": 1,
+        "media": media_items,
+        "stickers": stickers,
+    }
 
 
-def get_history(chat_id: int):
-    rows = db.execute(
-        """
-        SELECT role, content FROM messages
-        WHERE chat_id = ?
-        ORDER BY id DESC
-        LIMIT ?
-        """,
-        (chat_id, HISTORY_LIMIT)
-    ).fetchall()
+def apply_disk_payload(payload: dict[str, Any]):
+    media_items = payload.get("media") or []
+    stickers = payload.get("stickers") or {}
+
+    for item in media_items:
+        kind = str(item.get("kind", "")).strip()
+        name = str(item.get("name", "")).strip()
+        file_id = str(item.get("file_id", "")).strip()
+        if not kind or not name or not file_id:
+            continue
+        owner_id = int(item.get("owner_id") or 0)
+        rarity = str(item.get("rarity") or "Обычный")
+        reward = int(item.get("reward") if item.get("reward") is not None else 5)
+        archive_msg_id = int(item.get("archive_message_id") or 0)
+
+        if USE_POSTGRES:
+            db_execute(
+                "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, name) DO UPDATE SET "
+                "file_id=EXCLUDED.file_id, "
+                "owner_id=CASE WHEN EXCLUDED.owner_id != 0 THEN EXCLUDED.owner_id ELSE media.owner_id END, "
+                "rarity=EXCLUDED.rarity, "
+                "reward=EXCLUDED.reward, "
+                "archive_message_id=CASE WHEN EXCLUDED.archive_message_id != 0 THEN EXCLUDED.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, owner_id, rarity, reward, archive_msg_id),
+            )
+        else:
+            db_execute(
+                "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(kind, name) DO UPDATE SET "
+                "file_id=excluded.file_id, "
+                "owner_id=CASE WHEN excluded.owner_id != 0 THEN excluded.owner_id ELSE media.owner_id END, "
+                "rarity=excluded.rarity, "
+                "reward=excluded.reward, "
+                "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, owner_id, rarity, reward, archive_msg_id),
+            )
+
+        media_row = db_fetchone(
+            "SELECT id FROM media WHERE kind=? AND lower(name)=lower(?)",
+            (kind, name),
+        )
+        if media_row:
+            for uid in item.get("claimed_by") or []:
+                try:
+                    uid_int = int(uid)
+                except (TypeError, ValueError):
+                    continue
+                ensure_user(uid_int, "")
+                if USE_POSTGRES:
+                    db_execute(
+                        "INSERT INTO media_claims(user_id, media_id) VALUES(?, ?) ON CONFLICT DO NOTHING",
+                        (uid_int, media_row["id"]),
+                    )
+                else:
+                    db_execute(
+                        "INSERT OR IGNORE INTO media_claims(user_id, media_id) VALUES(?, ?)",
+                        (uid_int, media_row["id"]),
+                    )
+
+    for s_name, s_file_id in stickers.items():
+        if s_name and s_file_id:
+            set_setting("sticker:" + str(s_name).lower(), str(s_file_id))
+
+    db_commit()
+
+
+def _parent_disk_paths(file_path: str) -> list[str]:
+    if file_path.startswith("app:/"):
+        prefix = "app:/"
+        rest = file_path[len(prefix):].strip("/")
+    else:
+        prefix = "/"
+        rest = file_path.strip("/")
+    if "/" not in rest:
+        return []
+    parts = rest.split("/")[:-1]
+    paths: list[str] = []
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        paths.append(prefix + cur)
+    return paths
+
+
+async def _ensure_disk_parent_dirs(session: aiohttp.ClientSession):
+    for folder in _parent_disk_paths(YANDEX_DISK_PATH):
+        async with session.put(
+            YANDEX_DISK_API,
+            params={"path": folder},
+            headers=_yd_headers(),
+        ) as resp:
+            if resp.status not in (200, 201, 409):
+                text = await resp.text()
+                logging.warning("Яндекс Диск mkdir %s -> %s: %s", folder, resp.status, text)
+
+
+async def download_catalog_from_disk() -> dict[str, Any] | None:
+    if not yd_enabled():
+        return None
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(
+            f"{YANDEX_DISK_API}/download",
+            params={"path": YANDEX_DISK_PATH},
+            headers=_yd_headers(),
+        ) as resp:
+            if resp.status == 404:
+                return None
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"Яндекс Диск download {resp.status}: {text}")
+            data = await resp.json()
+            href = data.get("href")
+            if not href:
+                return None
+        async with session.get(href) as file_resp:
+            if file_resp.status != 200:
+                text = await file_resp.text()
+                raise RuntimeError(f"Яндекс Диск file fetch {file_resp.status}: {text}")
+            raw_text = await file_resp.text()
+            parsed = json.loads(raw_text)
+            return parsed if isinstance(parsed, dict) else None
+
+
+async def upload_catalog_to_disk(payload: dict[str, Any]):
+    if not yd_enabled():
+        return
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        await _ensure_disk_parent_dirs(session)
+        async with session.get(
+            f"{YANDEX_DISK_API}/upload",
+            params={"path": YANDEX_DISK_PATH, "overwrite": "true"},
+            headers=_yd_headers(),
+        ) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"Яндекс Диск upload link {resp.status}: {text}")
+            data = await resp.json()
+            href = data.get("href")
+            if not href:
+                raise RuntimeError("Яндекс Диск не вернул ссылку загрузки")
+        async with session.put(href, data=raw_bytes) as put_resp:
+            if put_resp.status not in (200, 201, 202):
+                text = await put_resp.text()
+                raise RuntimeError(f"Яндекс Диск PUT {put_resp.status}: {text}")
+
+
+async def save_catalog_to_disk() -> bool:
+    if not yd_enabled():
+        return False
+    async with _yd_lock:
+        try:
+            payload = build_disk_payload()
+            await upload_catalog_to_disk(payload)
+            return True
+        except Exception:
+            logging.exception("Не удалось сохранить каталог на Яндекс Диск (%s)", YANDEX_DISK_PATH)
+            return False
+
+
+async def restore_catalog_from_disk() -> bool:
+    if not yd_enabled():
+        logging.info("Яндекс Диск не настроен (нужны YANDEX_DISK_TOKEN и YANDEX_DISK_PATH)")
+        return False
+    async with _yd_lock:
+        try:
+            payload = await download_catalog_from_disk()
+            if not payload:
+                logging.info("На Яндекс Диске пока нет файла %s", YANDEX_DISK_PATH)
+                return False
+            apply_disk_payload(payload)
+            logging.info(
+                "Каталог скачан с Яндекс Диска (%s): медиа=%s, стикеров=%s",
+                YANDEX_DISK_PATH,
+                len(payload.get("media") or []),
+                len(payload.get("stickers") or {}),
+            )
+            return True
+        except Exception:
+            logging.exception("Не удалось скачать каталог с Яндекс Диска (%s)", YANDEX_DISK_PATH)
+            return False
+
+
+def schedule_disk_sync():
+    if yd_enabled():
+        asyncio.create_task(save_catalog_to_disk())
+
+
+async def is_storage_channel_valid(bot: Bot) -> bool:
+    global _bot_user_id
+    if not STORAGE_CHANNEL_ID:
+        return False
+    if _bot_user_id is None:
+        me = await bot.get_me()
+        _bot_user_id = me.id
+    if STORAGE_CHANNEL_ID == _bot_user_id or STORAGE_CHANNEL_ID > 0:
+        logging.warning("STORAGE_CHANNEL_ID=%s некорректен — архивирование в канал пропущено", STORAGE_CHANNEL_ID)
+        return False
+    return True
+
+
+async def archive_message_to_channel(bot: Bot, source_message: Message, tag: str) -> int:
+    if not await is_storage_channel_valid(bot):
+        return 0
+    try:
+        copied = await bot.copy_message(
+            chat_id=STORAGE_CHANNEL_ID,
+            from_chat_id=source_message.chat.id,
+            message_id=source_message.message_id,
+        )
+        await bot.send_message(
+            chat_id=STORAGE_CHANNEL_ID,
+            text=zunda_text(f"📦 Архив: {tag} 🫛"),
+            reply_to_message_id=copied.message_id,
+        )
+        return int(copied.message_id)
+    except Exception:
+        logging.exception("Не удалось скопировать материал в STORAGE_CHANNEL_ID=%s", STORAGE_CHANNEL_ID)
+        return 0
+
+
+def parse_command(text: str):
+    parts = (text or "").strip().split(maxsplit=2)
+    if not parts or parts[0].lower() != "зунда":
+        return None, ""
+    if len(parts) == 1:
+        return "help", ""
+    action = parts[1].lower()
+    argument = parts[2].strip() if len(parts) > 2 else ""
+    return action, argument
+
+
+def add_ai_chat_message(chat_id: int, role: str, content: str):
+    """Сохраняет сообщение общего контекста конкретного Telegram-чата."""
+    content = (content or "").strip()[:4000]
+    if not content:
+        return
+    db_execute(
+        "INSERT INTO ai_chat_history(chat_id, role, content) VALUES(?, ?, ?)",
+        (chat_id, role, content),
+    )
+    # Храним не более 100 последних сообщений на чат, чтобы база не росла бесконечно
+    db_execute(
+        "DELETE FROM ai_chat_history WHERE chat_id=? AND id NOT IN "
+        "(SELECT id FROM ai_chat_history WHERE chat_id=? ORDER BY id DESC LIMIT 100)",
+        (chat_id, chat_id),
+    )
+    db_commit()
+
+
+def get_ai_chat_history(chat_id: int, limit: int = 24) -> list[dict[str, str]]:
+    rows = db_fetchall(
+        "SELECT role, content FROM ai_chat_history WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+        (chat_id, limit),
+    )
     rows.reverse()
     return rows
 
 
-# ============================================================
-# TELEGRAM И GEMINI
-# ============================================================
+async def get_gemini_answer(chat_id: int, prompt: str, speaker_name: str) -> str:
+    if not GEMINI_API_KEY:
+        return zunda_text("❗ ИИ пока не настроен, добавь GEMINI_API_KEY в Render, нанода 🫛")
 
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-http_session = None
-bot_id = None
-bot_username = None
-last_reply_time = {}
+    lock = get_ai_chat_lock(chat_id)
+    async with lock:
+        try:
+            from openai import AsyncOpenAI
 
+            # Вопрос добавляется в общий контекст чата; параллельные ИИ-запросы
+            # одного чата обрабатываются последовательно.
+            add_ai_chat_message(chat_id, "user", f"{speaker_name}: {prompt}")
+            history = get_ai_chat_history(chat_id)
+            messages = [{
+                "role": "system",
+                "content": (
+                    "Ты Зундамон — бодрый, дружелюбный дух-горошек из эдамаме 🫛 "
+                    "Ты общаешься в общем групповом чате и помнишь сообщения участников, "
+                    "которые есть в переданном контексте. Учитывай, кто что сказал, "
+                    "не приписывай одному участнику слова другого, отвечай естественно и по теме. "
+                    "Отвечай по-русски от лица Зундамона, естественно вставляй «нанода» "
+                    "и эмодзи 💚❗✅💲🫛 по смыслу. Никогда не ставь точки в конце предложений и строк."
+                ),
+            }]
+            messages.extend(history)
 
-async def ask_gemini(chat_id: int):
-    # Текущее сообщение уже сохранено в истории обработчиком.
-    # Поэтому не добавляем его повторно.
-    history = get_history(chat_id)
-    contents = [
-        {"role": role, "parts": [{"text": content}]}
-        for role, content in history
-    ]
+            async with AsyncOpenAI(
+                api_key=GEMINI_API_KEY,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                timeout=45.0,
+                max_retries=2,
+            ) as client:
+                response = await client.chat.completions.create(
+                    model=GEMINI_MODEL,
+                    messages=messages,
+                )
 
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/"
-        f"models/{GEMINI_MODEL}:generateContent"
-    )
-    payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-        "contents": contents,
-        "generationConfig": {
-            "temperature": 0.9,
-            "maxOutputTokens": 500
-        }
-    }
+            raw = response.choices[0].message.content if response.choices else None
+            if not raw or not str(raw).strip():
+                logging.warning("Gemini returned an empty response (model=%s)", GEMINI_MODEL)
+                return zunda_text("❗ ИИ вернул пустой ответ, попробуй переформулировать вопрос, нанода 🫛")
+            answer = zunda_text(str(raw))
+            add_ai_chat_message(chat_id, "assistant", answer)
+            return answer
 
-    async with http_session.post(
-        url,
-        params={"key": GEMINI_API_KEY},
-        json=payload,
-        timeout=aiohttp.ClientTimeout(total=60)
-    ) as response:
-        data = await response.json()
-        if response.status != 200:
-            logging.error("Gemini error: %s", data)
-            return None
-
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return None
-
-        parts = candidates[0].get("content", {}).get("parts", [])
-        answer = "".join(part.get("text", "") for part in parts).strip()
-        return answer or None
-
-
-# ============================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# ============================================================
-
-def is_group(message: Message) -> bool:
-    return message.chat.type in ("group", "supergroup")
+        except ImportError:
+            logging.exception("OpenAI SDK is missing; install package 'openai'")
+            return zunda_text("❗ Модуль ИИ не установлен на сервере, добавь openai в requirements.txt, нанода 🫛")
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            logging.exception("Gemini request failed (model=%s, status=%s)", GEMINI_MODEL, status)
+            if status in (401, 403):
+                return zunda_text("❗ Ключ Gemini недействителен или не имеет доступа к API, проверь GEMINI_API_KEY, нанода 🫛")
+            if status == 404:
+                return zunda_text("❗ Модель Gemini не найдена, проверь GEMINI_MODEL в настройках Render, нанода 🫛")
+            if status == 429:
+                return zunda_text("❗ У Gemini временно закончился лимит запросов, попробуй чуть позже, нанода 🫛")
+            return zunda_text("❗ Не удалось связаться с ИИ, попробуй позже, нанода 🫛")
 
 
-def is_mentioned(message: Message) -> bool:
-    if not message.text:
-        return False
+async def send_media(
+    bot: Bot,
+    message: Message,
+    kind: str,
+    name: str = "",
+    allow_reward: bool = False,
+):
+    if name:
+        item = db_fetchone(
+            "SELECT * FROM media WHERE kind=? AND lower(name)=lower(?)",
+            (kind, name),
+        )
+    else:
+        item = db_fetchone(
+            "SELECT * FROM media WHERE kind=? ORDER BY RANDOM() LIMIT 1",
+            (kind,),
+        )
+    if not item:
+        await message.reply(zunda_text("❗ Пока таких материалов нет в библиотеке, нанода 🫛"))
+        return
+    if kind == "art":
+        reward_text = ""
+        if allow_reward and message.from_user:
+            claimed = db_fetchone(
+                "SELECT 1 FROM media_claims WHERE user_id=? AND media_id=?",
+                (message.from_user.id, item["id"]),
+            )
+            if not claimed:
+                ensure_user(message.from_user.id, message.from_user.username or "")
+                if USE_POSTGRES:
+                    db_execute(
+                        "INSERT INTO media_claims(user_id,media_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+                        (message.from_user.id, item["id"]),
+                    )
+                else:
+                    db_execute(
+                        "INSERT OR IGNORE INTO media_claims(user_id,media_id) VALUES(?,?)",
+                        (message.from_user.id, item["id"]),
+                    )
+                db_execute(
+                    "UPDATE users SET coins=coins+? WHERE user_id=?",
+                    (item["reward"], message.from_user.id),
+                )
+                db_commit()
+                reward_text = f"\n✅ Награда: +{item['reward']} 💲 зундамонет, нанода"
+                schedule_disk_sync()
+        caption = zunda_text(f"💚 Арт «{item['name']}» 🫛\nРедкость: {item['rarity']}{reward_text}")
+        await message.reply_photo(item["file_id"], caption=caption)
+    else:
+        await message.reply_audio(item["file_id"], caption=zunda_text(f"💚 Песня «{item['name']}» 🫛"))
 
-    text = message.text.lower()
-    if bot_username and f"@{bot_username.lower()}" in text:
-        return True
 
-    return any(name in text for name in ("анкомон", "анка", "анком", "анко"))
-
-
-def is_reply_to_bot(message: Message) -> bool:
-    if not message.reply_to_message:
-        return False
-    replied = message.reply_to_message.from_user
-    return bool(replied and replied.id == bot_id)
-
-
-async def user_is_admin(message: Message) -> bool:
+async def handle_message(message: Message, bot: Bot):
     if not message.from_user:
-        return False
-    try:
-        member = await bot.get_chat_member(message.chat.id, message.from_user.id)
-        return member.status in ("creator", "administrator")
-    except Exception:
-        logging.exception("Не удалось проверить администратора")
-        return False
-
-
-async def send_long_message(message: Message, text: str):
-    for start in range(0, len(text), MAX_REPLY_LENGTH):
-        chunk = text[start:start + MAX_REPLY_LENGTH]
-        await message.answer(escape(chunk), parse_mode="HTML")
-
-
-# ============================================================
-# КОМАНДЫ
-# ============================================================
-
-@dp.message(CommandStart())
-async def start_command(message: Message):
-    await message.answer(
-        "Привет! Я Анкомон 💗\n\n"
-        "Я могу общаться с тобой, поддерживать разговор "
-        "и знакомиться с участниками группы.\n\n"
-        "Добавь меня в группу и познакомь со всеми!"
-    )
-
-
-@dp.message(Command("help"))
-async def help_command(message: Message):
-    await message.answer(
-        "💗 Я Анкомон!\n\n"
-        "В личке просто напиши мне сообщение.\n"
-        "В группе можешь обратиться ко мне по имени "
-        "или ответить на моё сообщение.\n\n"
-        "Команды для администраторов:\n"
-        "/ankomon_on — включить общение\n"
-        "/ankomon_off — выключить общение\n"
-        "/ankomon_status — проверить состояние"
-    )
-
-
-@dp.message(Command("ankomon_on"))
-async def enable_command(message: Message):
-    if is_group(message) and not await user_is_admin(message):
-        await message.reply("Включать меня в группе могут администраторы 💗")
         return
-    set_chat_enabled(message.chat.id, True)
-    await message.answer("Ура! Я снова с вами 💗")
+    text = message.text or message.caption or ""
+    action, arg = parse_command(text)
 
-
-@dp.message(Command("ankomon_off"))
-async def disable_command(message: Message):
-    if is_group(message) and not await user_is_admin(message):
-        await message.reply("Выключать меня в группе могут администраторы.")
-        return
-    set_chat_enabled(message.chat.id, False)
-    await message.answer("Хорошо, пока побуду потише 🌸")
-
-
-@dp.message(Command("ankomon_status"))
-async def status_command(message: Message):
-    text = (
-        "Анкомон сейчас включена 💗"
-        if is_chat_enabled(message.chat.id)
-        else "Анкомон сейчас выключена."
-    )
-    await message.answer(text)
-
-
-# ============================================================
-# ОБРАБОТКА СООБЩЕНИЙ
-# ============================================================
-
-@dp.message()
-async def handle_message(message: Message):
-    if not message.text:
-        return
-    if not message.from_user or message.from_user.is_bot:
-        return
-    if message.text.startswith("/"):
+    # Изменено: отвечаем на обычные сообщения, а не только сохраняем их в память
+    if action is None:
+        if (
+            text.strip()
+            and not text.lstrip().startswith("/")
+            and not message.from_user.is_bot
+        ):
+            speaker = (
+                message.from_user.full_name
+                or message.from_user.username
+                or "Участник"
+            )
+            answer = await get_gemini_answer(
+                message.chat.id,
+                text.strip(),
+                speaker
+            )
+            await message.reply(answer)
         return
 
-    chat_id = message.chat.id
-    if not is_chat_enabled(chat_id):
+    user_id = message.from_user.id
+    ensure_user(user_id, message.from_user.username or "")
+
+    if action in ("help", "помощь", "команды"):
+        await message.reply(
+            zunda_text(
+                "🫛 Команды Зундамона, нанода 💚\n"
+                "зунда профиль — профиль\n"
+                "зунда баланс — баланс 💲\n"
+                "зунда работа — заработать монеты 💲\n"
+                "зунда дейли — ежедневная награда 💲\n"
+                "зунда топ — рейтинг богачей 💲\n"
+                "зунда арт — случайный арт с наградой 💚\n"
+                "зунда арт [название] — арт без награды\n"
+                "зунда песня [название] — песня\n"
+                "зунда стикеры — список стикеров\n"
+                "зунда [название стикера] — отправить стикер\n"
+                "зунда ии [вопрос] — поболтать с Зундамоном 💚\n"
+                "зунда монетка — орёл или решка\n"
+                "зунда кубик — бросить игровой кубик 🎲\n"
+                "зунда шар ВОПРОС — ответ магического шара 🔮\n"
+                "зунда выбор вариант 1 | вариант 2 — выбрать случайно\n"
+                "зунда обнять / погладить — действие над сообщением участника\n"
+                "зунда забыть — очистить память ИИ этого чата (админ)\n"
+                "зунда реп [ответ на сообщение] — репутация 💚\n"
+                "зунда синк — скачать каталог с Яндекс Диска (админ) ✅\n"
+                "зунда добавить арт [редкость] НАЗВАНИЕ — фото с подписью или ответ (админ)\n"
+                "зунда добавить песню НАЗВАНИЕ — аудио с подписью или ответ (админ)\n"
+                "зунда редкость НАЗВАНИЕ РЕДКОСТЬ — редкость арта (админ)\n"
+                "зунда удалить арт НАЗВАНИЕ — удалить арт (админ)\n"
+                "зунда удалить песню НАЗВАНИЕ — удалить песню (админ)\n"
+                "зунда установить НАЗВАНИЕ — сохранить стикер (админ)\n"
+                "зунда удалить стикер НАЗВАНИЕ — удалить стикер (админ)"
+            )
+        )
         return
 
-    group = is_group(message)
-    should_answer = not group
-
-    if group:
-        if is_mentioned(message) or is_reply_to_bot(message):
-            should_answer = True
-        elif random.random() < AMBIENT_REPLY_CHANCE:
-            should_answer = True
-
-    if not should_answer:
-        return
-
-    now = time.time()
-    previous = last_reply_time.get(chat_id, 0)
-    if now - previous < CHAT_COOLDOWN:
-        return
-    last_reply_time[chat_id] = now
-
-    user_name = message.from_user.full_name or "Собеседник"
-    user_text = message.text.strip()
-    if not user_text:
-        return
-
-    save_message(chat_id, "user", f"{user_name}: {user_text}")
-
-    try:
-        async with message.chat.action("typing"):
-            answer = await ask_gemini(chat_id)
-
-        if not answer:
-            await message.reply("Я немного задумалась... Напиши мне ещё раз 💗")
+    if action in ("синк", "sync"):
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
             return
+        if not yd_enabled():
+            await message.reply(zunda_text("❗ Яндекс Диск не настроен в переменных окружения, нанода 🫛"))
+            return
+        ok = await restore_catalog_from_disk()
+        await message.reply(
+            zunda_text("✅ Каталог скачан и восстановлен с Яндекс Диска, нанода 🫛")
+            if ok
+            else zunda_text("❗ Не удалось скачать каталог с Диска, проверь файл и токен, нанода 🫛")
+        )
+        return
 
-        save_message(chat_id, "model", answer)
-        await send_long_message(message, answer)
+    if action in ("профиль", "проф"):
+        row = db_fetchone("SELECT * FROM users WHERE user_id=?", (user_id,))
+        await message.reply(
+            zunda_text(
+                f"💚 Профиль {message.from_user.full_name} 🫛\n"
+                f"💲 Зундамонеты: {row['coins']}\n"
+                f"💚 Репутация: {row['reputation']}, нанода"
+            )
+        )
+        return
 
-    except (asyncio.TimeoutError, aiohttp.ClientError):
-        logging.exception("Таймаут или ошибка соединения с Gemini")
-        await message.reply("Что-то я задумалась надолго 😅 Попробуй ещё раз.")
-    except Exception:
-        logging.exception("Ошибка обработки сообщения")
-        await message.reply("Ой, у меня что-то сломалось. Попробуй чуть позже 💗")
+    if action in ("баланс", "монеты"):
+        row = db_fetchone("SELECT coins FROM users WHERE user_id=?", (user_id,))
+        await message.reply(zunda_text(f"💲 У тебя {row['coins']} зундамонет, нанода 🫛"))
+        return
+
+    if action in ("работа", "ворк"):
+        amount = random.randint(10, 40)
+        db_execute("UPDATE users SET coins=coins+? WHERE user_id=?", (amount, user_id))
+        db_commit()
+        await message.reply(zunda_text(f"✅ Ты поработал и получил +{amount} 💲, нанода 🫛"))
+        return
+
+    if action in ("дейли", "daily"):
+        today = date.today().isoformat()
+        row = db_fetchone("SELECT last_daily FROM users WHERE user_id=?", (user_id,))
+        if row and row["last_daily"] == today:
+            await message.reply(zunda_text("❗ Сегодня награда уже взята, приходи завтра, нанода 🫛"))
+            return
+        amount = 50
+        db_execute(
+            "UPDATE users SET coins=coins+?, last_daily=? WHERE user_id=?",
+            (amount, today, user_id),
+        )
+        db_commit()
+        await message.reply(zunda_text(f"✅ Ежедневная награда: +{amount} 💲, нанода 🫛"))
+        return
+
+    if action in ("топ", "топмонет"):
+        rows = db_fetchall(
+            "SELECT username,user_id,coins FROM users ORDER BY coins DESC LIMIT 10"
+        )
+        lines = ["💲 Топ богачей 🫛:"]
+        for i, row in enumerate(rows, 1):
+            name = ("@" + row["username"]) if row["username"] else f"ID {row['user_id']}"
+            lines.append(f"{i} {name} — {row['coins']} 💲")
+        await message.reply(zunda_text("\n".join(lines)))
+        return
+
+    if action in ("кубик", "кости", "dice"):
+        await message.reply_dice(emoji="🎲")
+        return
+
+    if action in ("шар", "8ball"):
+        if not arg:
+            await message.reply(zunda_text("❗ Задай вопрос магическому шару, нанода 🫛"))
+            return
+        answer = random.choice([
+            "💚 Определённо да, нанода 🫛",
+            "✅ Похоже, что да, нанода 🫛",
+            "🔮 Звёзды говорят: возможно, нанода",
+            "🤔 Пока не могу сказать, нанода 🫛",
+            "❗ Скорее нет, нанода 🫛",
+            "💚 Лучше спросить позже, нанода 🫛",
+        ])
+        await message.reply(zunda_text(f"🔮 {answer}"))
+        return
+
+    if action == "выбор":
+        options = [part.strip() for part in arg.split("|") if part.strip()]
+        if len(options) < 2:
+            await message.reply(zunda_text("❗ Напиши варианты через вертикальную черту: зунда выбор чай | кофе 🫛"))
+            return
+        chosen = random.choice(options)
+        await message.reply(zunda_text(f"💚 Зундамон выбирает: {chosen}, нанода 🫛"))
+        return
+
+    if action in ("обнять", "погладить"):
+        target = message.reply_to_message
+        if target and target.from_user:
+            target_name = target.from_user.full_name or target.from_user.username or "тебя"
+        else:
+            target_name = "всех в чате"
+        if action == "обнять":
+            response = f"🫂 Зундамон крепко обнимает {target_name}, нанода 💚"
+        else:
+            response = f"🐾 Зундамон нежно гладит {target_name}, нанода 💚"
+        await message.reply(zunda_text(response))
+        return
+
+    if action in ("забыть", "очиститьпамять"):
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Очищать общую память чата может только администратор, нанода 🫛"))
+            return
+        db_execute("DELETE FROM ai_chat_history WHERE chat_id=?", (message.chat.id,))
+        db_commit()
+        await message.reply(zunda_text("🧹 Общая память ИИ этого чата очищена, начнём новую историю, нанода 💚"))
+        return
+
+    if action in ("монетка", "орел", "орёл"):
+        await message.reply(zunda_text(random.choice(["💲 Орёл, нанода 🫛", "💲 Решка, нанода 🫛"])))
+        return
+
+    if action in ("ии", "ai"):
+        if not arg:
+            await message.reply(zunda_text("❗ Напиши вопрос после команды: зунда ии привет 🫛"))
+        else:
+            speaker = message.from_user.full_name or message.from_user.username or "Участник"
+            answer = await get_gemini_answer(message.chat.id, arg, speaker)
+            # Отправляем именно reply на сообщение, в котором вызвали ИИ
+            await message.reply(answer)
+        return
+
+    if action in ("стоп",):
+        await message.reply(zunda_text("💚 Хорошо, остановились, нанода 🫛"))
+        return
+
+    if action in ("арт", "арты"):
+        await send_media(bot, message, "art", arg, allow_reward=not bool(arg))
+        return
+
+    if action in ("песня", "музыка"):
+        await send_media(bot, message, "song", arg, allow_reward=False)
+        return
+
+    if action == "стикеры":
+        rows = db_fetchall(
+            "SELECT key FROM bot_settings WHERE key LIKE ? ORDER BY key",
+            ("sticker:%",),
+        )
+        names = [row["key"].split(":", 1)[1] for row in rows]
+        body = "\n".join(names) if names else "Пока нет, нанода 🫛"
+        await message.reply(zunda_text(f"💚 Сохранённые стикеры:\n{body}"))
+        return
+
+    if action == "установить":
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
+            return
+        if not arg:
+            await message.reply(zunda_text("❗ Ответь на стикер командой: зунда установить НАЗВАНИЕ 🫛"))
+            return
+        reply = message.reply_to_message
+        if not reply or not reply.sticker:
+            await message.reply(zunda_text("❗ Нужно ответить именно на сообщение со стикером, нанода 🫛"))
+            return
+        sticker_name = arg.lower()
+        set_setting("sticker:" + sticker_name, reply.sticker.file_id)
+        await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
+        saved = await save_catalog_to_disk()
+        disk_note = " и на Яндекс Диск" if saved else ""
+        await message.reply(zunda_text(f"✅ Стикер «{arg}» сохранён{disk_note}, нанода 🫛"))
+        return
+
+    if action == "удалить" and arg.lower().startswith("стикер "):
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
+            return
+        name = arg.split(maxsplit=1)[1].strip().lower()
+        db_execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
+        db_commit()
+        await save_catalog_to_disk()
+        await message.reply(zunda_text(f"✅ Стикер «{name}» удалён, нанода 🫛"))
+        return
+
+    if action == "добавить":
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Добавлять материалы могут только админы, нанода 🫛"))
+            return
+        parts = arg.split(maxsplit=2)
+        if len(parts) < 2 or parts[0].lower() not in ("арт", "песню"):
+            await message.reply(
+                zunda_text(
+                    "❗ Формат: зунда добавить арт [редкость] НАЗВАНИЕ или "
+                    "зунда добавить песню НАЗВАНИЕ 🫛"
+                )
+            )
+            return
+        kind = "art" if parts[0].lower() == "арт" else "song"
+        rarity = "Обычный"
+        reward = 5
+        if kind == "art" and len(parts) == 3 and parts[1].lower() in RARITIES:
+            rarity_key = parts[1].lower()
+            rarity = RARITY_CANONICAL[rarity_key]
+            reward = RARITIES[rarity_key]
+            name = parts[2].strip()
+        else:
+            name = " ".join(parts[1:]).strip()
+        if not name:
+            await message.reply(zunda_text("❗ Укажи название материала после команды, нанода 🫛"))
+            return
+        reply = message.reply_to_message
+        source_msg = reply or message
+        file_id = None
+        if kind == "art":
+            if source_msg.photo:
+                file_id = source_msg.photo[-1].file_id
+            elif source_msg.document and (source_msg.document.mime_type or "").startswith("image/"):
+                file_id = source_msg.document.file_id
+        else:
+            if source_msg.audio:
+                file_id = source_msg.audio.file_id
+            elif source_msg.document and (source_msg.document.mime_type or "").startswith("audio/"):
+                file_id = source_msg.document.file_id
+        if not file_id:
+            await message.reply(
+                zunda_text("❗ Прикрепи фото или аудио с подписью команды либо ответь на них, нанода 🫛")
+            )
+            return
+        archive_msg_id = await archive_message_to_channel(bot, source_msg, f"{kind}:{name}")
+        if USE_POSTGRES:
+            db_execute(
+                "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(kind,name) DO UPDATE SET "
+                "file_id=EXCLUDED.file_id, "
+                "owner_id=EXCLUDED.owner_id, "
+                "rarity=EXCLUDED.rarity, "
+                "reward=EXCLUDED.reward, "
+                "archive_message_id=CASE WHEN EXCLUDED.archive_message_id != 0 THEN EXCLUDED.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, user_id, rarity, reward, archive_msg_id),
+            )
+        else:
+            db_execute(
+                "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(kind,name) DO UPDATE SET "
+                "file_id=excluded.file_id, "
+                "owner_id=excluded.owner_id, "
+                "rarity=excluded.rarity, "
+                "reward=excluded.reward, "
+                "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
+                (kind, name, file_id, user_id, rarity, reward, archive_msg_id),
+            )
+        db_commit()
+        saved = await save_catalog_to_disk()
+        cloud_note = " и на Яндекс Диск" if saved else ""
+        if archive_msg_id:
+            cloud_note += " + архив в ТГ"
+        if kind == "art":
+            await message.reply(
+                zunda_text(
+                    f"✅ Арт «{name}» добавлен{cloud_note} "
+                    f"(редкость: {rarity}, награда: {reward} 💲), нанода 🫛"
+                )
+            )
+        else:
+            await message.reply(zunda_text(f"✅ Песня «{name}» добавлена{cloud_note}, нанода 🫛"))
+        return
+
+    if action == "редкость":
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Назначать редкость могут только админы, нанода 🫛"))
+            return
+        parts = arg.rsplit(maxsplit=1)
+        if len(parts) != 2 or parts[1].lower() not in RARITIES:
+            await message.reply(
+                zunda_text("❗ Формат: зунда редкость НАЗВАНИЕ обычный/необычный/редкий/эпический/легендарный 🫛")
+            )
+            return
+        name, rarity_key = parts[0], parts[1].lower()
+        rarity = RARITY_CANONICAL[rarity_key]
+        reward = RARITIES[rarity_key]
+        rowcount = db_execute(
+            "UPDATE media SET rarity=?, reward=? WHERE kind='art' AND lower(name)=lower(?)",
+            (rarity, reward, name),
+        )
+        db_commit()
+        if rowcount:
+            await save_catalog_to_disk()
+            await message.reply(
+                zunda_text(f"✅ Арту «{name}» назначена редкость «{rarity}» (+{reward} 💲), нанода 🫛")
+            )
+        else:
+            await message.reply(zunda_text("❗ Арт с таким названием не найден, нанода 🫛"))
+        return
+
+    if action == "удалить":
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Удалять материалы могут только админы, нанода 🫛"))
+            return
+        parts = arg.split(maxsplit=1)
+        if len(parts) != 2 or parts[0].lower() not in ("арт", "песню"):
+            await message.reply(zunda_text("❗ Формат: зунда удалить арт НАЗВАНИЕ или зунда удалить песню НАЗВАНИЕ 🫛"))
+            return
+        kind = "art" if parts[0].lower() == "арт" else "song"
+        rowcount = db_execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
+        db_commit()
+        if rowcount:
+            await save_catalog_to_disk()
+            await message.reply(zunda_text("✅ Материал удалён, нанода 🫛"))
+        else:
+            await message.reply(zunda_text("❗ Материал не найден, нанода 🫛"))
+        return
+
+    if action in ("реп", "репутация"):
+        if not message.reply_to_message or not message.reply_to_message.from_user:
+            await message.reply(zunda_text("❗ Ответь на сообщение пользователя командой: зунда реп 🫛"))
+            return
+        target_id = message.reply_to_message.from_user.id
+        if target_id == user_id:
+            await message.reply(zunda_text("❗ Себе репутацию поднимать нельзя, нанода 🫛"))
+            return
+        ensure_user(target_id, message.reply_to_message.from_user.username or "")
+        db_execute("UPDATE users SET reputation=reputation+1 WHERE user_id=?", (target_id,))
+        db_commit()
+        await message.reply(zunda_text("💚 Репутация повышена, нанода 🫛"))
+        return
+
+    sticker_id = get_setting("sticker:" + action.lower())
+    if sticker_id:
+        await message.reply_sticker(sticker_id)
+        return
+
+    await message.reply(zunda_text("❗ Не знаю такую команду, напиши «зунда помощь», нанода 🫛"))
 
 
-# ============================================================
-# WEBHOOK ДЛЯ БЕСПЛАТНОГО RENDER WEB SERVICE
-# ============================================================
+async def main():
+    global _bot_user_id
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
+    init_db()
+    await restore_catalog_from_disk()
 
-async def index(request: web.Request):
-    return web.Response(text="Анкомон работает 💗")
-
-
-async def health(request: web.Request):
-    return web.Response(text="ok")
-
-
-async def telegram_webhook(request: web.Request):
-    received_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
-    if not hmac.compare_digest(received_secret, WEBHOOK_SECRET):
-        raise web.HTTPUnauthorized(text="Invalid webhook secret")
-
-    try:
-        data = await request.json()
-        update = Update.model_validate(data, context={"bot": bot})
-        await dp.feed_update(bot, update)
-    except Exception:
-        logging.exception("Ошибка обработки Telegram update")
-        raise web.HTTPInternalServerError(text="Update processing failed")
-
-    return web.Response(text="ok")
-
-
-async def on_startup(app: web.Application):
-    global http_session, bot_id, bot_username
-
-    http_session = aiohttp.ClientSession()
+    bot = Bot(token=BOT_TOKEN)
     me = await bot.get_me()
-    bot_id = me.id
-    bot_username = me.username
+    _bot_user_id = me.id
+    logging.info("Бот @%s (ID %s) запущен, админов: %s", me.username, me.id, len(ADMIN_IDS))
 
-    webhook_url = f"{RENDER_EXTERNAL_URL}{WEBHOOK_PATH}"
-    await bot.set_webhook(
-        url=webhook_url,
-        secret_token=WEBHOOK_SECRET,
-        allowed_updates=dp.resolve_used_update_types()
-    )
-
-    logging.info("Анкомон запущена: @%s", bot_username)
-    logging.info("Webhook установлен: %s", webhook_url)
-
-
-async def on_cleanup(app: web.Application):
-    # Не удаляем webhook при остановке: Telegram сохранит адрес,
-    # а следующий запуск сервиса повторно установит его.
-    global http_session
-
-    if http_session and not http_session.closed:
-        await http_session.close()
-
-    await bot.session.close()
-    db.close()
-
-
-def create_app() -> web.Application:
-    app = web.Application()
-    app.router.add_get("/", index)
-    app.router.add_get("/health", health)
-    app.router.add_post(WEBHOOK_PATH, telegram_webhook)
-    app.on_startup.append(on_startup)
-    app.on_cleanup.append(on_cleanup)
-    return app
+    dp = Dispatcher()
+    dp.message.register(handle_message, F.text | F.caption)
+    try:
+        logging.info("Запускаю Telegram long polling")
+        # aiogram самостоятельно повторяет getUpdates при сетевых ошибках;
+        # увеличиваем интервал backoff, чтобы не долбить Telegram при аварии сети.
+        await dp.start_polling(
+            bot,
+            polling_timeout=30,
+            backoff_config=BackoffConfig(
+                min_delay=1.0,
+                max_delay=30.0,
+                factor=1.5,
+                jitter=0.2,
+            ),
+            handle_as_tasks=True,
+            handle_signals=True,
+            close_bot_session=False,
+        )
+    except asyncio.CancelledError:
+        logging.info("Polling отменён — завершаю работу")
+        raise
+    except Exception:
+        logging.exception("Polling завершился с критической ошибкой")
+        raise
+    finally:
+        logging.info("Закрываю ресурсы бота")
+        await bot.session.close()
+        db_close()
 
 
 if __name__ == "__main__":
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s | %(levelname)s | %(message)s"
-    )
-    web.run_app(create_app(), host="0.0.0.0", port=PORT)
+    asyncio.run(main())
