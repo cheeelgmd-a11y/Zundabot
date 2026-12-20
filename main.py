@@ -341,7 +341,8 @@ def build_disk_payload() -> dict[str, Any]:
         })
 
     sticker_rows = db_fetchall(
-        "SELECT key, value FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key"
+        "SELECT key, value FROM bot_settings WHERE key LIKE ? ORDER BY key",
+        ("sticker:%",),
     )
     stickers = {
         row["key"].split(":", 1)[1]: row["value"]
@@ -803,7 +804,10 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     if action == "стикеры":
-        rows = db_fetchall("SELECT key FROM bot_settings WHERE key LIKE 'sticker:%' ORDER BY key")
+        rows = db_fetchall(
+            "SELECT key FROM bot_settings WHERE key LIKE ? ORDER BY key",
+            ("sticker:%",),
+        )
         names = [row["key"].split(":", 1)[1] for row in rows]
         body = "\n".join(names) if names else "Пока нет, нанода 🫛"
         await message.answer(zunda_text(f"💚 Сохранённые стикеры:\n{body}"))
@@ -1012,3 +1016,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
