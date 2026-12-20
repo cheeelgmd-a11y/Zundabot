@@ -27,7 +27,7 @@ class HealthHandler(BaseHTTPRequestHandler):
 
         if alive:
             self.wfile.write(
-                "Zunda bot is running!".encode("utf-8")
+                b"Zunda bot is running!"
             )
         else:
             self.wfile.write(
@@ -44,7 +44,11 @@ def start_web_server():
         HealthHandler
     )
 
-    print(f"Web server started on port {PORT}", flush=True)
+    print(
+        f"Web server started on port {PORT}",
+        flush=True
+    )
+
     server.serve_forever()
 
 
@@ -77,7 +81,7 @@ def main():
             print("Starting Zunda bot...", flush=True)
 
             bot_process = subprocess.Popen(
-                [[sys.executable, "-u", "web.py"]
+                [sys.executable, "-u", "web.py"]
             )
 
             started = time.monotonic()
@@ -96,7 +100,10 @@ def main():
             )
 
         except Exception as error:
-            print(f"Launcher error: {error}", flush=True)
+            print(
+                f"Launcher error: {error}",
+                flush=True
+            )
 
         time.sleep(delay)
         delay = min(delay * 2, 60)
