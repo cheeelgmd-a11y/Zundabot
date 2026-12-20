@@ -2,11 +2,13 @@ import asyncio
 import json
 import logging
 import os
+import posixpath
 import random
 import sqlite3
 from datetime import date
 from typing import Any
 
+import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
 
@@ -18,13 +20,10 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
-# Yandex Object Storage (S3-совместимое облако)
-YC_BUCKET = os.getenv("YC_BUCKET", "").strip()
-YC_ACCESS_KEY = os.getenv("YC_ACCESS_KEY", "").strip()
-YC_SECRET_KEY = os.getenv("YC_SECRET_KEY", "").strip()
-YC_ENDPOINT = os.getenv("YC_ENDPOINT", "https://storage.yandexcloud.net").strip()
-YC_REGION = os.getenv("YC_REGION", "ru-central1").strip()
-YC_CATALOG_KEY = os.getenv("YC_CATALOG_KEY", "zundamon/catalog.json").strip()
+# Яндекс Диск (REST API)
+YANDEX_DISK_TOKEN = os.getenv("YANDEX_DISK_TOKEN", "").strip()
+YANDEX_DISK_PATH = os.getenv("YANDEX_DISK_PATH", "app:/zundamon/catalog.json").strip()
+YANDEX_DISK_API = "https://cloud-api.yandex.net/v1/disk/resources"
 
 STORAGE_CHANNEL_RAW = os.getenv("STORAGE_CHANNEL_ID", "").strip()
 STORAGE_CHANNEL_ID: int | None = None
@@ -79,31 +78,15 @@ USE_POSTGRES = bool(DATABASE_URL)
 _pg_conn = None
 _sqlite_conn: sqlite3.Connection | None = None
 _bot_user_id: int | None = None
-_s3_client = None
-_s3_lock = asyncio.Lock()
+_yd_lock = asyncio.Lock()
 
 
-def yc_enabled() -> bool:
-    return bool(YC_BUCKET and YC_ACCESS_KEY and YC_SECRET_KEY)
+def yd_enabled() -> bool:
+    return bool(YANDEX_DISK_TOKEN and YANDEX_DISK_PATH)
 
 
-def get_s3_client():
-    global _s3_client
-    if not yc_enabled():
-        return None
-    if _s3_client is None:
-        import boto3
-        from botocore.config import Config
-
-        _s3_client = boto3.client(
-            "s3",
-            endpoint_url=YC_ENDPOINT,
-            region_name=YC_REGION,
-            aws_access_key_id=YC_ACCESS_KEY,
-            aws_secret_access_key=YC_SECRET_KEY,
-            config=Config(signature_version="s3v4"),
-        )
-    return _s3_client
+def _yd_headers() -> dict[str, str]:
+    return {"Authorization": f"OAuth {YANDEX_DISK_TOKEN}"}
 
 
 def _normalize_pg_url(url: str) -> str:
@@ -323,7 +306,7 @@ def set_setting(key: str, value: str):
     db_commit()
 
 
-def build_yc_payload() -> dict[str, Any]:
+def build_disk_payload() -> dict[str, Any]:
     media_rows = db_fetchall(
         "SELECT id, kind, name, file_id, owner_id, rarity, reward, archive_message_id "
         "FROM media ORDER BY id"
@@ -366,7 +349,7 @@ def build_yc_payload() -> dict[str, Any]:
     }
 
 
-def apply_yc_payload(payload: dict[str, Any]):
+def apply_disk_payload(payload: dict[str, Any]):
     media_items = payload.get("media") or []
     stickers = payload.get("stickers") or {}
 
@@ -435,71 +418,128 @@ def apply_yc_payload(payload: dict[str, Any]):
     db_commit()
 
 
-def _yc_upload_sync(raw_bytes: bytes):
-    client = get_s3_client()
-    if client is None:
-        return
-    client.put_object(
-        Bucket=YC_BUCKET,
-        Key=YC_CATALOG_KEY,
-        Body=raw_bytes,
-        ContentType="application/json; charset=utf-8",
-    )
+def _parent_disk_paths(file_path: str) -> list[str]:
+    if file_path.startswith("app:/"):
+        prefix = "app:/"
+        rest = file_path[len(prefix):].strip("/")
+    else:
+        prefix = "/"
+        rest = file_path.strip("/")
+    if "/" not in rest:
+        return []
+    parts = rest.split("/")[:-1]
+    paths: list[str] = []
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        paths.append(prefix + cur)
+    return paths
 
 
-def _yc_download_sync() -> dict[str, Any] | None:
-    client = get_s3_client()
-    if client is None:
+async def _ensure_disk_parent_dirs(session: aiohttp.ClientSession):
+    for folder in _parent_disk_paths(YANDEX_DISK_PATH):
+        async with session.put(
+            YANDEX_DISK_API,
+            params={"path": folder},
+            headers=_yd_headers(),
+        ) as resp:
+            if resp.status not in (200, 201, 409):
+                text = await resp.text()
+                logging.warning("Яндекс Диск mkdir %s -> %s: %s", folder, resp.status, text)
+
+
+async def download_catalog_from_disk() -> dict[str, Any] | None:
+    if not yd_enabled():
         return None
-    from botocore.exceptions import ClientError
+    timeout = aiohttp.ClientTimeout(total=20)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(
+            f"{YANDEX_DISK_API}/download",
+            params={"path": YANDEX_DISK_PATH},
+            headers=_yd_headers(),
+        ) as resp:
+            if resp.status == 404:
+                return None
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"Яндекс Диск download {resp.status}: {text}")
+            data = await resp.json()
+            href = data.get("href")
+            if not href:
+                return None
+        async with session.get(href) as file_resp:
+            if file_resp.status != 200:
+                text = await file_resp.text()
+                raise RuntimeError(f"Яндекс Диск file fetch {file_resp.status}: {text}")
+            raw_text = await file_resp.text()
+            parsed = json.loads(raw_text)
+            return parsed if isinstance(parsed, dict) else None
 
-    try:
-        resp = client.get_object(Bucket=YC_BUCKET, Key=YC_CATALOG_KEY)
-        body = resp["Body"].read().decode("utf-8")
-        data = json.loads(body)
-        return data if isinstance(data, dict) else None
-    except ClientError as exc:
-        code = (exc.response or {}).get("Error", {}).get("Code", "")
-        if code in ("NoSuchKey", "404"):
-            return None
-        raise
 
-
-async def save_catalog_to_yc():
-    if not yc_enabled():
+async def upload_catalog_to_disk(payload: dict[str, Any]):
+    if not yd_enabled():
         return
-    async with _s3_lock:
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    timeout = aiohttp.ClientTimeout(total=25)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        await _ensure_disk_parent_dirs(session)
+        async with session.get(
+            f"{YANDEX_DISK_API}/upload",
+            params={"path": YANDEX_DISK_PATH, "overwrite": "true"},
+            headers=_yd_headers(),
+        ) as resp:
+            if resp.status != 200:
+                text = await resp.text()
+                raise RuntimeError(f"Яндекс Диск upload link {resp.status}: {text}")
+            data = await resp.json()
+            href = data.get("href")
+            if not href:
+                raise RuntimeError("Яндекс Диск не вернул ссылку загрузки.")
+        async with session.put(href, data=raw_bytes) as put_resp:
+            if put_resp.status not in (200, 201, 202):
+                text = await put_resp.text()
+                raise RuntimeError(f"Яндекс Диск PUT {put_resp.status}: {text}")
+
+
+async def save_catalog_to_disk() -> bool:
+    if not yd_enabled():
+        return False
+    async with _yd_lock:
         try:
-            payload = build_yc_payload()
-            raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-            await asyncio.to_thread(_yc_upload_sync, raw_bytes)
+            payload = build_disk_payload()
+            await upload_catalog_to_disk(payload)
+            return True
         except Exception:
-            logging.exception("Не удалось сохранить каталог в Yandex Object Storage (%s/%s)", YC_BUCKET, YC_CATALOG_KEY)
+            logging.exception("Не удалось сохранить каталог на Яндекс Диск (%s)", YANDEX_DISK_PATH)
+            return False
 
 
-async def restore_catalog_from_yc():
-    if not yc_enabled():
-        logging.info("Yandex Object Storage не настроен (нужны YC_BUCKET, YC_ACCESS_KEY, YC_SECRET_KEY).")
-        return
-    async with _s3_lock:
+async def restore_catalog_from_disk() -> bool:
+    if not yd_enabled():
+        logging.info("Яндекс Диск не настроен (нужны YANDEX_DISK_TOKEN и YANDEX_DISK_PATH).")
+        return False
+    async with _yd_lock:
         try:
-            payload = await asyncio.to_thread(_yc_download_sync)
+            payload = await download_catalog_from_disk()
             if not payload:
-                logging.info("В Yandex Object Storage пока нет каталога %s.", YC_CATALOG_KEY)
-                return
-            apply_yc_payload(payload)
+                logging.info("На Яндекс Диске пока нет файла %s.", YANDEX_DISK_PATH)
+                return False
+            apply_disk_payload(payload)
             logging.info(
-                "Каталог восстановлен из Yandex Object Storage: медиа=%s, стикеров=%s",
+                "Каталог скачан с Яндекс Диска (%s): медиа=%s, стикеров=%s",
+                YANDEX_DISK_PATH,
                 len(payload.get("media") or []),
                 len(payload.get("stickers") or {}),
             )
+            return True
         except Exception:
-            logging.exception("Не удалось восстановить каталог из Yandex Object Storage (%s/%s)", YC_BUCKET, YC_CATALOG_KEY)
+            logging.exception("Не удалось скачать каталог с Яндекс Диска (%s)", YANDEX_DISK_PATH)
+            return False
 
 
-def schedule_yc_sync():
-    if yc_enabled():
-        asyncio.create_task(save_catalog_to_yc())
+def schedule_disk_sync():
+    if yd_enabled():
+        asyncio.create_task(save_catalog_to_disk())
 
 
 async def is_storage_channel_valid(bot: Bot) -> bool:
@@ -613,7 +653,7 @@ async def send_media(
                 )
                 db_commit()
                 reward_text = f"\n🎁 Награда: +{item['reward']} зундамонет"
-                schedule_yc_sync()
+                schedule_disk_sync()
         caption = f"🎨 {item['name']}\nРедкость: {item['rarity']}{reward_text}"
         await message.answer_photo(item["file_id"], caption=caption)
     else:
@@ -647,6 +687,7 @@ async def handle_message(message: Message, bot: Bot):
             "зунда ии [вопрос] — поговорить с ИИ\n"
             "зунда монетка — орёл или решка\n"
             "зунда реп [ответ на сообщение] — репутация\n"
+            "зунда синк — скачать каталог с Яндекс Диска (админ)\n"
             "зунда добавить арт [редкость] НАЗВАНИЕ — добавить арт (админ)\n"
             "зунда добавить песню НАЗВАНИЕ — добавить песню (админ)\n"
             "зунда редкость НАЗВАНИЕ РЕДКОСТЬ — установить редкость (админ)\n"
@@ -654,6 +695,21 @@ async def handle_message(message: Message, bot: Bot):
             "зунда удалить песню НАЗВАНИЕ — удалить песню (админ)\n"
             "зунда установить НАЗВАНИЕ — сохранить стикер (админ, ответом на стикер)\n"
             "зунда удалить стикер НАЗВАНИЕ — удалить стикер (админ)"
+        )
+        return
+
+    if action in ("синк", "sync"):
+        if not is_admin(user_id):
+            await message.answer("Эта команда доступна только администраторам.")
+            return
+        if not yd_enabled():
+            await message.answer("Яндекс Диск не настроен в переменных окружения.")
+            return
+        ok = await restore_catalog_from_disk()
+        await message.answer(
+            "✅ Каталог скачан и восстановлен с Яндекс Диска."
+            if ok
+            else "Не удалось скачать каталог (возможно, файл ещё не создан на Диске)."
         )
         return
 
@@ -747,8 +803,9 @@ async def handle_message(message: Message, bot: Bot):
         sticker_name = arg.lower()
         set_setting("sticker:" + sticker_name, reply.sticker.file_id)
         await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
-        await save_catalog_to_yc()
-        await message.answer(f"✅ Стикер «{arg}» сохранён в облаке! Вызов: зунда {arg}")
+        saved = await save_catalog_to_disk()
+        disk_note = " и на Яндекс Диск" if saved else ""
+        await message.answer(f"✅ Стикер «{arg}» сохранён{disk_note}! Вызов: зунда {arg}")
         return
 
     if action == "удалить" and arg.lower().startswith("стикер "):
@@ -758,7 +815,7 @@ async def handle_message(message: Message, bot: Bot):
         name = arg.split(maxsplit=1)[1].strip().lower()
         db_execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
         db_commit()
-        await save_catalog_to_yc()
+        await save_catalog_to_disk()
         await message.answer(f"Стикер «{name}» удалён из каталога (если он существовал).")
         return
 
@@ -828,8 +885,8 @@ async def handle_message(message: Message, bot: Bot):
                 (kind, name, file_id, user_id, rarity, reward, archive_msg_id),
             )
         db_commit()
-        await save_catalog_to_yc()
-        cloud_note = " и в Yandex Object Storage" if yc_enabled() else ""
+        saved = await save_catalog_to_disk()
+        cloud_note = " и на Яндекс Диск" if saved else ""
         if archive_msg_id:
             cloud_note += " + архив в ТГ"
         if kind == "art":
@@ -858,7 +915,7 @@ async def handle_message(message: Message, bot: Bot):
         )
         db_commit()
         if rowcount:
-            await save_catalog_to_yc()
+            await save_catalog_to_disk()
             await message.answer(f"✅ Арту «{name}» назначена редкость «{rarity}». Награда: {reward} 🪙.")
         else:
             await message.answer("Арт с таким названием не найден.")
@@ -876,7 +933,7 @@ async def handle_message(message: Message, bot: Bot):
         rowcount = db_execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
         db_commit()
         if rowcount:
-            await save_catalog_to_yc()
+            await save_catalog_to_disk()
             await message.answer("Материал удалён.")
         else:
             await message.answer("Материал не найден.")
@@ -910,7 +967,7 @@ async def main():
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения.")
     init_db()
-    await restore_catalog_from_yc()
+    await restore_catalog_from_disk()
 
     bot = Bot(token=BOT_TOKEN)
     me = await bot.get_me()
@@ -928,6 +985,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
