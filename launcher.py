@@ -1,3 +1,4 @@
+
 import os
 import sys
 import time
@@ -12,7 +13,8 @@ running = True
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
+
+    def send_health_response(self, include_body=True):
         alive = (
             bot_process is not None
             and bot_process.poll() is None
@@ -23,16 +25,23 @@ class HealthHandler(BaseHTTPRequestHandler):
             "Content-Type",
             "text/plain; charset=utf-8"
         )
+        self.send_header("Content-Length", str(
+            len(b"Zunda bot is running!")
+            if alive else len(b"Zunda bot is restarting")
+        ))
         self.end_headers()
 
-        if alive:
-            self.wfile.write(
-                b"Zunda bot is running!"
-            )
-        else:
-            self.wfile.write(
-                b"Zunda bot is restarting"
-            )
+        if include_body:
+            if alive:
+                self.wfile.write(b"Zunda bot is running!")
+            else:
+                self.wfile.write(b"Zunda bot is restarting")
+
+    def do_GET(self):
+        self.send_health_response(True)
+
+    def do_HEAD(self):
+        self.send_health_response(False)
 
     def log_message(self, format, *args):
         pass
