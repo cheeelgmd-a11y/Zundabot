@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -52,12 +51,9 @@ def is_admin(user_id: int) -> bool:
 
 
 def zunda_text(text: str) -> str:
-    """Убирает лишние пробелы и чрезмерные пустые строки."""
-    lines = [line.rstrip() for line in text.splitlines()]
-    result = "\n".join(lines)
-    result = re.sub(r"\n{3,}", "\n\n", result)
-    result = re.sub(r"[ \t]{2,}", " ", result)
-    return result.strip()
+    cleaned = re.sub(r"(?<!\.)\.(?=\s|$|\n)", "", text)
+    lines = [line.rstrip() for line in cleaned.splitlines()]
+    return "\n".join(lines).strip()
 
 
 RARITIES = {
@@ -121,10 +117,7 @@ def _get_pg_conn():
     from psycopg.rows import dict_row
 
     if _pg_conn is None or _pg_conn.closed:
-        _pg_conn = psycopg.connect(
-            _normalize_pg_url(DATABASE_URL),
-            row_factory=dict_row
-        )
+        _pg_conn = psycopg.connect(_normalize_pg_url(DATABASE_URL), row_factory=dict_row)
     return _pg_conn
 
 
@@ -150,16 +143,12 @@ def db_execute(sql: str, params: tuple[Any, ...] = ()):
         except Exception:
             pg.rollback()
             raise
-
     conn = _get_sqlite_conn()
     cur = conn.execute(sql, params)
     return cur.rowcount
 
 
-def db_fetchone(
-    sql: str,
-    params: tuple[Any, ...] = ()
-) -> dict[str, Any] | None:
+def db_fetchone(sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
     if USE_POSTGRES:
         pg = _get_pg_conn()
         try:
@@ -170,16 +159,12 @@ def db_fetchone(
         except Exception:
             pg.rollback()
             raise
-
     conn = _get_sqlite_conn()
     row = conn.execute(sql, params).fetchone()
     return dict(row) if row is not None else None
 
 
-def db_fetchall(
-    sql: str,
-    params: tuple[Any, ...] = ()
-) -> list[dict[str, Any]]:
+def db_fetchall(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
     if USE_POSTGRES:
         pg = _get_pg_conn()
         try:
@@ -190,7 +175,6 @@ def db_fetchall(
         except Exception:
             pg.rollback()
             raise
-
     conn = _get_sqlite_conn()
     rows = conn.execute(sql, params).fetchall()
     return [dict(row) for row in rows]
@@ -306,25 +290,13 @@ def init_db():
     CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat_id_id
         ON ai_chat_history(chat_id, id DESC);
     """)
-
-    columns = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(media)").fetchall()
-    }
-
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(media)").fetchall()}
     if "rarity" not in columns:
-        conn.execute(
-            "ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'"
-        )
+        conn.execute("ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'")
     if "reward" not in columns:
-        conn.execute(
-            "ALTER TABLE media ADD COLUMN reward INTEGER DEFAULT 5"
-        )
+        conn.execute("ALTER TABLE media ADD COLUMN reward INTEGER DEFAULT 5")
     if "archive_message_id" not in columns:
-        conn.execute(
-            "ALTER TABLE media ADD COLUMN archive_message_id INTEGER DEFAULT 0"
-        )
-
+        conn.execute("ALTER TABLE media ADD COLUMN archive_message_id INTEGER DEFAULT 0")
     conn.commit()
     logging.info("База данных: локальный SQLite (%s)", DATABASE)
 
@@ -332,8 +304,7 @@ def init_db():
 def ensure_user(user_id: int, username: str = ""):
     if USE_POSTGRES:
         db_execute(
-            "INSERT INTO users(user_id, username) VALUES(?, ?) "
-            "ON CONFLICT(user_id) DO NOTHING",
+            "INSERT INTO users(user_id, username) VALUES(?, ?) ON CONFLICT(user_id) DO NOTHING",
             (user_id, username or ""),
         )
     else:
@@ -341,20 +312,13 @@ def ensure_user(user_id: int, username: str = ""):
             "INSERT OR IGNORE INTO users(user_id, username) VALUES(?, ?)",
             (user_id, username or ""),
         )
-
     if username:
-        db_execute(
-            "UPDATE users SET username=? WHERE user_id=?",
-            (username, user_id)
-        )
+        db_execute("UPDATE users SET username=? WHERE user_id=?", (username, user_id))
     db_commit()
 
 
 def get_setting(key: str) -> str | None:
-    row = db_fetchone(
-        "SELECT value FROM bot_settings WHERE key=?",
-        (key,)
-    )
+    row = db_fetchone("SELECT value FROM bot_settings WHERE key=?", (key,))
     return row["value"] if row else None
 
 
@@ -362,309 +326,6 @@ def set_setting(key: str, value: str):
     if USE_POSTGRES:
         db_execute(
             "INSERT INTO bot_settings(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
-            (key, value),
-        )
-    else:
-        db_execute(
-            "INSERT INTO bot_settings(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (key, value),
-        )
-    db_commit()
-
-
-def build_disk_payload() -> dict[str, Any]:
-    media_rows = db_fetchall(
-        "SELECT id, kind, name, file_id, owner_id, rarity, reward, archive_message_id "
-        "FROM media ORDER BY id"
-    )
-
-    claim_rows = db_fetchall(
-        "SELECT mc.user_id, m.kind, m.name "
-        "FROM media_claims mc JOIN media m ON m.id = mc.media_id"
-    )
-
-    claims_map: dict[tuple[str, str], list[int]] = {}
-
-    for row in claim_rows:
-        key = (row["kind"], row["name"].lower())
-        claims_map.setdefault(key, []).append(int(row["user_id"]))
-
-    media_items = []
-
-    for row in media_rows:
-        key = (row["kind"], row["name"].lower())
-        media_items.append({
-            "kind": row["kind"],
-            "name": row["name"],
-            "file_id": row["file_id"],
-            "owner_id": int(row["owner_id"]),
-            "rarity": row["rarity"] or "Обычный",
-            "reward": int(
-                row["reward"] if row["reward"] is not None else 5
-            ),
-            "archive_message_id": int(row["archive_message_id"] or 0),
-            "claimed_by": sorted(set(claims_map.get(key, []))),
-        })
-
-    sticker_rows = db_fetchall(
-        "SELECT key, value FROM bot_settings WHERE key LIKE ? ORDER BY key",
-        ("sticker:%",),
-    )
-
-    stickers = {
-        row["key"].split(":", 1)[1]: row["value"]
-        for row in sticker_rows
-    }
-
-    return {
-        "version": 1,
-        "media": media_items,
-        "stickers": stickers,
-    }
-
-
-def apply_disk_payload(payload: dict[str, Any]):
-    media_items = payload.get("media") or []
-    stickers = payload.get("stickers") or {}
-
-    for item in media_items:
-        kind = str(item.get("kind", "")).strip()
-        name = str(item.get("name", "")).strip()
-        file_id = str(item.get("file_id", "")).strip()
-
-        if not kind or not name or not file_id:
-            continue
-
-        owner_id = int(item.get("owner_id") or 0)
-        rarity = str(item.get("rarity") or "Обычный")
-        reward = int(
-            item.get("reward") if item.get("reward") is not None else 5
-        )
-        archive_msg_id = int(item.get("archive_message_id") or 0)
-
-        if USE_POSTGRES:
-            db_execute(
-                "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(kind, name) DO UPDATE SET "
-                "file_id=EXCLUDED.file_id, "
-                "owner_id=CASE WHEN EXCLUDED.owner_id != 0 THEN EXCLUDED.owner_id ELSE media.owner_id END, "
-                "rarity=EXCLUDED.rarity, "
-                "reward=EXCLUDED.reward, "
-                "archive_message_id=CASE WHEN EXCLUDED.archive_message_id != 0 THEN EXCLUDED.archive_message_id ELSE media.archive_message_id END",
-                (
-                    kind, name, file_id, owner_id,
-                    rarity, reward, archive_msg_id
-                ),
-            )
-        else:
-            db_execute(
-                "INSERT INTO media(kind, name, file_id, owner_id, rarity, reward, archive_message_id) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(kind, name) DO UPDATE SET "
-                "file_id=excluded.file_id, "
-                "owner_id=CASE WHEN excluded.owner_id != 0 THEN excluded.owner_id ELSE media.owner_id END, "
-                "rarity=excluded.rarity, "
-                "reward=excluded.reward, "
-                "archive_message_id=CASE WHEN excluded.archive_message_id != 0 THEN excluded.archive_message_id ELSE media.archive_message_id END",
-                (
-                    kind, name, file_id, owner_id,
-                    rarity, reward, archive_msg_id
-                ),
-            )
-
-        media_row = db_fetchone(
-            "SELECT id FROM media WHERE kind=? AND lower(name)=lower(?)",
-            (kind, name),
-        )
-
-        if media_row:
-            for uid in item.get("claimed_by") or []:
-                try:
-                    uid_int = int(uid)
-                except (TypeError, ValueError):
-                    continue
-
-                ensure_user(uid_int, "")
-
-                if USE_POSTGRES:
-                    db_execute(
-                        "INSERT INTO media_claims(user_id, media_id) "
-                        "VALUES(?, ?) ON CONFLICT DO NOTHING",
-                        (uid_int, media_row["id"]),
-                    )
-                else:
-                    db_execute(
-                        "INSERT OR IGNORE INTO media_claims(user_id, media_id) "
-                        "VALUES(?, ?)",
-                        (uid_int, media_row["id"]),
-                    )
-
-    for s_name, s_file_id in stickers.items():
-        if s_name and s_file_id:
-            set_setting(
-                "sticker:" + str(s_name).lower(),
-                str(s_file_id)
-            )
-
-    db_commit()
-
-
-def _parent_disk_paths(file_path: str) -> list[str]:
-    if file_path.startswith("app:/"):
-        prefix = "app:/"
-        rest = file_path[len(prefix):].strip("/")
-    else:
-        prefix = "/"
-        rest = file_path.strip("/")
-
-    if "/" not in rest:
-        return []
-
-    parts = rest.split("/")[:-1]
-    paths: list[str] = []
-    cur = ""
-
-    for part in parts:
-        cur = f"{cur}/{part}" if cur else part
-        paths.append(prefix + cur)
-
-    return paths
-
-
-async def _ensure_disk_parent_dirs(session: aiohttp.ClientSession):
-    for folder in _parent_disk_paths(YANDEX_DISK_PATH):
-        async with session.put(
-            YANDEX_DISK_API,
-            params={"path": folder},
-            headers=_yd_headers(),
-        ) as resp:
-            if resp.status not in (200, 201, 409):
-                text = await resp.text()
-                logging.warning(
-                    "Яндекс Диск mkdir %s -> %s: %s",
-                    folder, resp.status, text
-                )
-
-
-async def download_catalog_from_disk() -> dict[str, Any] | None:
-    if not yd_enabled():
-        return None
-
-    timeout = aiohttp.ClientTimeout(total=20)
-
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.get(
-            f"{YANDEX_DISK_API}/download",
-            params={"path": YANDEX_DISK_PATH},
-            headers=_yd_headers(),
-        ) as resp:
-            if resp.status == 404:
-                return None
-
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(
-                    f"Яндекс Диск download {resp.status}: {text}"
-                )
-
-            data = await resp.json()
-            href = data.get("href")
-
-            if not href:
-                return None
-
-        async with session.get(href) as file_resp:
-            if file_resp.status != 200:
-                text = await file_resp.text()
-                raise RuntimeError(
-                    f"Яндекс Диск file fetch {file_resp.status}: {text}"
-                )
-
-            raw_text = await file_resp.text()
-            parsed = json.loads(raw_text)
-            return parsed if isinstance(parsed, dict) else None
-
-
-async def upload_catalog_to_disk(payload: dict[str, Any]):
-    if not yd_enabled():
-        return
-
-    raw_bytes = json.dumps(
-        payload,
-        ensure_ascii=False,
-        indent=2
-    ).encode("utf-8")
-
-    timeout = aiohttp.ClientTimeout(total=25)
-
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        await _ensure_disk_parent_dirs(session)
-
-        async with session.get(
-            f"{YANDEX_DISK_API}/upload",
-            params={
-                "path": YANDEX_DISK_PATH,
-                "overwrite": "true"
-            },
-            headers=_yd_headers(),
-        ) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                raise RuntimeError(
-                    f"Яндекс Диск upload link {resp.status}: {text}"
-                )
-
-            data = await resp.json()
-            href = data.get("href")
-
-            if not href:
-                raise RuntimeError(
-                    "Яндекс Диск не вернул ссылку загрузки"
-                )
-
-        async with session.put(href, data=raw_bytes) as put_resp:
-            if put_resp.status not in (200, 201, 202):
-                text = await put_resp.text()
-                raise RuntimeError(
-                    f"Яндекс Диск PUT {put_resp.status}: {text}"
-                )
-
-
-async def save_catalog_to_disk() -> bool:
-    if not yd_enabled():
-        return False
-
-    async with _yd_lock:
-        try:
-            payload = build_disk_payload()
-            await upload_catalog_to_disk(payload)
-            return True
-        except Exception:
-            logging.exception(
-                "Не удалось сохранить каталог на Яндекс Диск (%s)",
-                YANDEX_DISK_PATH
-            )
-            return False
-
-
-async def restore_catalog_from_disk() -> bool:
-    if not yd_enabled():
-        logging.info(
-            "Яндекс Диск не настроен (нужны YANDEX_DISK_TOKEN и YANDEX_DISK_PATH)"
-        )
-        return False
-
-    async with _yd_lock:
-        try:
-            payload = await download_catalog_from_disk()
-
-            if not payload:
-                logging.info(
-                    "На Яндекс Диске пока нет файла %s",
-                    YANDEX_DISK_   "INSERT INTO bot_settings(key,value) VALUES(?,?) "
             "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
             (key, value),
         )
@@ -719,9 +380,7 @@ def build_disk_payload() -> dict[str, Any]:
         "media": media_items,
         "stickers": stickers,
     }
-
-
-def apply_disk_payload(payload: dict[str, Any]):
+    def apply_disk_payload(payload: dict[str, Any]):
     media_items = payload.get("media") or []
     stickers = payload.get("stickers") or {}
 
@@ -1006,7 +665,11 @@ async def get_gemini_answer(chat_id: int, prompt: str, speaker_name: str) -> str
                     "которые есть в переданном контексте. Учитывай, кто что сказал, "
                     "не приписывай одному участнику слова другого, отвечай естественно и по теме. "
                     "Отвечай по-русски от лица Зундамона, естественно вставляй «нанода» "
-                    "и эмодзи 💚❗✅💲🫛 по смыслу. Никогда не ставь точки в конце предложений и строк."
+                    "и эмодзи 💚✅🎉😎⚡🔥🌟✨🫛 по смыслу. "
+                    "Пиши коротко: обычно 1–3 предложения. "
+                    "Не делай большие пустые промежутки между фразами, не повторяй одну мысль. "
+                    "Подробно объясняй только если собеседник сам попросил. "
+                    "Не ставь точки в конце предложений и строк."
                 ),
             }]
             messages.extend(history)
@@ -1095,32 +758,19 @@ async def send_media(
         await message.reply_photo(item["file_id"], caption=caption)
     else:
         await message.reply_audio(item["file_id"], caption=zunda_text(f"💚 Песня «{item['name']}» 🫛"))
-
-
-async def handle_message(message: Message, bot: Bot):
+        async def handle_message(message: Message, bot: Bot):
     if not message.from_user:
         return
     text = message.text or message.caption or ""
     action, arg = parse_command(text)
-
-    # Изменено: отвечаем на обычные сообщения, а не только сохраняем их в память
     if action is None:
-        if (
-            text.strip()
-            and not text.lstrip().startswith("/")
-            and not message.from_user.is_bot
-        ):
-            speaker = (
-                message.from_user.full_name
-                or message.from_user.username
-                or "Участник"
-            )
-            answer = await get_gemini_answer(
-                message.chat.id,
-                text.strip(),
-                speaker
-            )
-            await message.reply(answer)
+        # Сохраняем обычные сообщения всех участников, чтобы ИИ видел общий разговор.
+        # Команды и пустые сообщения в контекст не попадают.
+        if text.strip() and not text.lstrip().startswith("/"):
+            speaker = message.from_user.full_name or message.from_user.username or "Участник"
+            lock = get_ai_chat_lock(message.chat.id)
+            async with lock:
+                add_ai_chat_message(message.chat.id, "user", f"{speaker}: {text.strip()}")
         return
 
     user_id = message.from_user.id
@@ -1487,7 +1137,7 @@ async def handle_message(message: Message, bot: Bot):
         await message.reply_sticker(sticker_id)
         return
 
-    await message.reply(zunda_text("❗ Не знаю такую команду, напиши «зунда помощь», нанода 🫛"))
+    return
 
 
 async def main():
