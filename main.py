@@ -11,6 +11,7 @@ from typing import Any
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message
+from aiogram.utils.backoff import BackoffConfig
 
 logging.basicConfig(level=logging.INFO)
 
@@ -85,6 +86,15 @@ _pg_conn = None
 _sqlite_conn: sqlite3.Connection | None = None
 _bot_user_id: int | None = None
 _yd_lock = asyncio.Lock()
+_ai_chat_locks: dict[int, asyncio.Lock] = {}
+
+
+def get_ai_chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = _ai_chat_locks.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ai_chat_locks[chat_id] = lock
+    return lock
 
 
 def yd_enabled() -> bool:
@@ -221,6 +231,14 @@ def init_db():
                 user2 BIGINT NOT NULL,
                 PRIMARY KEY(user1, user2)
             );
+            CREATE TABLE IF NOT EXISTS ai_chat_history (
+                id BIGSERIAL PRIMARY KEY,
+                chat_id BIGINT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat_id_id
+                ON ai_chat_history(chat_id, id DESC);
             """)
             cur.execute(
                 "ALTER TABLE media ADD COLUMN IF NOT EXISTS archive_message_id BIGINT DEFAULT 0"
@@ -263,6 +281,14 @@ def init_db():
         user2 INTEGER NOT NULL,
         PRIMARY KEY(user1, user2)
     );
+    CREATE TABLE IF NOT EXISTS ai_chat_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat_id_id
+        ON ai_chat_history(chat_id, id DESC);
     """)
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(media)").fetchall()}
     if "rarity" not in columns:
@@ -593,35 +619,91 @@ def parse_command(text: str):
     return action, argument
 
 
-async def get_gemini_answer(prompt: str) -> str:
+def add_ai_chat_message(chat_id: int, role: str, content: str):
+    """Сохраняет сообщение общего контекста конкретного Telegram-чата."""
+    content = (content or "").strip()[:4000]
+    if not content:
+        return
+    db_execute(
+        "INSERT INTO ai_chat_history(chat_id, role, content) VALUES(?, ?, ?)",
+        (chat_id, role, content),
+    )
+    # Храним не более 100 последних сообщений на чат, чтобы база не росла бесконечно
+    db_execute(
+        "DELETE FROM ai_chat_history WHERE chat_id=? AND id NOT IN "
+        "(SELECT id FROM ai_chat_history WHERE chat_id=? ORDER BY id DESC LIMIT 100)",
+        (chat_id, chat_id),
+    )
+    db_commit()
+
+
+def get_ai_chat_history(chat_id: int, limit: int = 24) -> list[dict[str, str]]:
+    rows = db_fetchall(
+        "SELECT role, content FROM ai_chat_history WHERE chat_id=? ORDER BY id DESC LIMIT ?",
+        (chat_id, limit),
+    )
+    rows.reverse()
+    return rows
+
+
+async def get_gemini_answer(chat_id: int, prompt: str, speaker_name: str) -> str:
     if not GEMINI_API_KEY:
         return zunda_text("❗ ИИ пока не настроен, добавь GEMINI_API_KEY в Render, нанода 🫛")
-    try:
-        from openai import AsyncOpenAI
 
-        client = AsyncOpenAI(
-            api_key=GEMINI_API_KEY,
-            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
-        )
-        response = await client.chat.completions.create(
-            model=GEMINI_MODEL,
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "Ты Зундамон — бодрый, дружелюбный дух-горошек из эдамаме 🫛 "
-                        "Отвечай по-русски от лица Зундамона, естественно вставляй «нанода» "
-                        "и эмодзи 💚❗✅💲🫛 по смыслу. Никогда не ставь точки в конце предложений и строк."
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-        )
-        raw = response.choices[0].message.content or "❗ Не получилось придумать ответ, нанода 🫛"
-        return zunda_text(raw)
-    except Exception:
-        logging.exception("Gemini request failed")
-        return zunda_text("❗ Не удалось связаться с ИИ, попробуй позже, нанода 🫛")
+    lock = get_ai_chat_lock(chat_id)
+    async with lock:
+        try:
+            from openai import AsyncOpenAI
+
+            # Вопрос добавляется в общий контекст чата; параллельные ИИ-запросы
+            # одного чата обрабатываются последовательно.
+            add_ai_chat_message(chat_id, "user", f"{speaker_name}: {prompt}")
+            history = get_ai_chat_history(chat_id)
+            messages = [{
+                "role": "system",
+                "content": (
+                    "Ты Зундамон — бодрый, дружелюбный дух-горошек из эдамаме 🫛 "
+                    "Ты общаешься в общем групповом чате и помнишь сообщения участников, "
+                    "которые есть в переданном контексте. Учитывай, кто что сказал, "
+                    "не приписывай одному участнику слова другого, отвечай естественно и по теме. "
+                    "Отвечай по-русски от лица Зундамона, естественно вставляй «нанода» "
+                    "и эмодзи 💚❗✅💲🫛 по смыслу. Никогда не ставь точки в конце предложений и строк."
+                ),
+            }]
+            messages.extend(history)
+
+            async with AsyncOpenAI(
+                api_key=GEMINI_API_KEY,
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+                timeout=45.0,
+                max_retries=2,
+            ) as client:
+                response = await client.chat.completions.create(
+                    model=GEMINI_MODEL,
+                    messages=messages,
+                )
+
+            raw = response.choices[0].message.content if response.choices else None
+            if not raw or not str(raw).strip():
+                logging.warning("Gemini returned an empty response (model=%s)", GEMINI_MODEL)
+                return zunda_text("❗ ИИ вернул пустой ответ, попробуй переформулировать вопрос, нанода 🫛")
+            answer = zunda_text(str(raw))
+            add_ai_chat_message(chat_id, "assistant", answer)
+            return answer
+
+        except ImportError:
+            logging.exception("OpenAI SDK is missing; install package 'openai'")
+            return zunda_text("❗ Модуль ИИ не установлен на сервере, добавь openai в requirements.txt, нанода 🫛")
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            logging.exception("Gemini request failed (model=%s, status=%s)", GEMINI_MODEL, status)
+            if status in (401, 403):
+                return zunda_text("❗ Ключ Gemini недействителен или не имеет доступа к API, проверь GEMINI_API_KEY, нанода 🫛")
+            if status == 404:
+                return zunda_text("❗ Модель Gemini не найдена, проверь GEMINI_MODEL в настройках Render, нанода 🫛")
+            if status == 429:
+                return zunda_text("❗ У Gemini временно закончился лимит запросов, попробуй чуть позже, нанода 🫛")
+            return zunda_text("❗ Не удалось связаться с ИИ, попробуй позже, нанода 🫛")
 
 
 async def send_media(
@@ -642,7 +724,7 @@ async def send_media(
             (kind,),
         )
     if not item:
-        await message.answer(zunda_text("❗ Пока таких материалов нет в библиотеке, нанода 🫛"))
+        await message.reply(zunda_text("❗ Пока таких материалов нет в библиотеке, нанода 🫛"))
         return
     if kind == "art":
         reward_text = ""
@@ -671,9 +753,9 @@ async def send_media(
                 reward_text = f"\n✅ Награда: +{item['reward']} 💲 зундамонет, нанода"
                 schedule_disk_sync()
         caption = zunda_text(f"💚 Арт «{item['name']}» 🫛\nРедкость: {item['rarity']}{reward_text}")
-        await message.answer_photo(item["file_id"], caption=caption)
+        await message.reply_photo(item["file_id"], caption=caption)
     else:
-        await message.answer_audio(item["file_id"], caption=zunda_text(f"💚 Песня «{item['name']}» 🫛"))
+        await message.reply_audio(item["file_id"], caption=zunda_text(f"💚 Песня «{item['name']}» 🫛"))
 
 
 async def handle_message(message: Message, bot: Bot):
@@ -682,13 +764,20 @@ async def handle_message(message: Message, bot: Bot):
     text = message.text or message.caption or ""
     action, arg = parse_command(text)
     if action is None:
+        # Сохраняем обычные сообщения всех участников, чтобы ИИ видел общий разговор.
+        # Команды и пустые сообщения в контекст не попадают.
+        if text.strip() and not text.lstrip().startswith("/"):
+            speaker = message.from_user.full_name or message.from_user.username or "Участник"
+            lock = get_ai_chat_lock(message.chat.id)
+            async with lock:
+                add_ai_chat_message(message.chat.id, "user", f"{speaker}: {text.strip()}")
         return
 
     user_id = message.from_user.id
     ensure_user(user_id, message.from_user.username or "")
 
     if action in ("help", "помощь", "команды"):
-        await message.answer(
+        await message.reply(
             zunda_text(
                 "🫛 Команды Зундамона, нанода 💚\n"
                 "зунда профиль — профиль\n"
@@ -703,6 +792,11 @@ async def handle_message(message: Message, bot: Bot):
                 "зунда [название стикера] — отправить стикер\n"
                 "зунда ии [вопрос] — поболтать с Зундамоном 💚\n"
                 "зунда монетка — орёл или решка\n"
+                "зунда кубик — бросить игровой кубик 🎲\n"
+                "зунда шар ВОПРОС — ответ магического шара 🔮\n"
+                "зунда выбор вариант 1 | вариант 2 — выбрать случайно\n"
+                "зунда обнять / погладить — действие над сообщением участника\n"
+                "зунда забыть — очистить память ИИ этого чата (админ)\n"
                 "зунда реп [ответ на сообщение] — репутация 💚\n"
                 "зунда синк — скачать каталог с Яндекс Диска (админ) ✅\n"
                 "зунда добавить арт [редкость] НАЗВАНИЕ — фото с подписью или ответ (админ)\n"
@@ -718,13 +812,13 @@ async def handle_message(message: Message, bot: Bot):
 
     if action in ("синк", "sync"):
         if not is_admin(user_id):
-            await message.answer(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
+            await message.reply(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
             return
         if not yd_enabled():
-            await message.answer(zunda_text("❗ Яндекс Диск не настроен в переменных окружения, нанода 🫛"))
+            await message.reply(zunda_text("❗ Яндекс Диск не настроен в переменных окружения, нанода 🫛"))
             return
         ok = await restore_catalog_from_disk()
-        await message.answer(
+        await message.reply(
             zunda_text("✅ Каталог скачан и восстановлен с Яндекс Диска, нанода 🫛")
             if ok
             else zunda_text("❗ Не удалось скачать каталог с Диска, проверь файл и токен, нанода 🫛")
@@ -733,7 +827,7 @@ async def handle_message(message: Message, bot: Bot):
 
     if action in ("профиль", "проф"):
         row = db_fetchone("SELECT * FROM users WHERE user_id=?", (user_id,))
-        await message.answer(
+        await message.reply(
             zunda_text(
                 f"💚 Профиль {message.from_user.full_name} 🫛\n"
                 f"💲 Зундамонеты: {row['coins']}\n"
@@ -744,21 +838,21 @@ async def handle_message(message: Message, bot: Bot):
 
     if action in ("баланс", "монеты"):
         row = db_fetchone("SELECT coins FROM users WHERE user_id=?", (user_id,))
-        await message.answer(zunda_text(f"💲 У тебя {row['coins']} зундамонет, нанода 🫛"))
+        await message.reply(zunda_text(f"💲 У тебя {row['coins']} зундамонет, нанода 🫛"))
         return
 
     if action in ("работа", "ворк"):
         amount = random.randint(10, 40)
         db_execute("UPDATE users SET coins=coins+? WHERE user_id=?", (amount, user_id))
         db_commit()
-        await message.answer(zunda_text(f"✅ Ты поработал и получил +{amount} 💲, нанода 🫛"))
+        await message.reply(zunda_text(f"✅ Ты поработал и получил +{amount} 💲, нанода 🫛"))
         return
 
     if action in ("дейли", "daily"):
         today = date.today().isoformat()
         row = db_fetchone("SELECT last_daily FROM users WHERE user_id=?", (user_id,))
         if row and row["last_daily"] == today:
-            await message.answer(zunda_text("❗ Сегодня награда уже взята, приходи завтра, нанода 🫛"))
+            await message.reply(zunda_text("❗ Сегодня награда уже взята, приходи завтра, нанода 🫛"))
             return
         amount = 50
         db_execute(
@@ -766,7 +860,7 @@ async def handle_message(message: Message, bot: Bot):
             (amount, today, user_id),
         )
         db_commit()
-        await message.answer(zunda_text(f"✅ Ежедневная награда: +{amount} 💲, нанода 🫛"))
+        await message.reply(zunda_text(f"✅ Ежедневная награда: +{amount} 💲, нанода 🫛"))
         return
 
     if action in ("топ", "топмонет"):
@@ -777,22 +871,75 @@ async def handle_message(message: Message, bot: Bot):
         for i, row in enumerate(rows, 1):
             name = ("@" + row["username"]) if row["username"] else f"ID {row['user_id']}"
             lines.append(f"{i} {name} — {row['coins']} 💲")
-        await message.answer(zunda_text("\n".join(lines)))
+        await message.reply(zunda_text("\n".join(lines)))
+        return
+
+    if action in ("кубик", "кости", "dice"):
+        await message.reply_dice(emoji="🎲")
+        return
+
+    if action in ("шар", "8ball"):
+        if not arg:
+            await message.reply(zunda_text("❗ Задай вопрос магическому шару, нанода 🫛"))
+            return
+        answer = random.choice([
+            "💚 Определённо да, нанода 🫛",
+            "✅ Похоже, что да, нанода 🫛",
+            "🔮 Звёзды говорят: возможно, нанода",
+            "🤔 Пока не могу сказать, нанода 🫛",
+            "❗ Скорее нет, нанода 🫛",
+            "💚 Лучше спросить позже, нанода 🫛",
+        ])
+        await message.reply(zunda_text(f"🔮 {answer}"))
+        return
+
+    if action == "выбор":
+        options = [part.strip() for part in arg.split("|") if part.strip()]
+        if len(options) < 2:
+            await message.reply(zunda_text("❗ Напиши варианты через вертикальную черту: зунда выбор чай | кофе 🫛"))
+            return
+        chosen = random.choice(options)
+        await message.reply(zunda_text(f"💚 Зундамон выбирает: {chosen}, нанода 🫛"))
+        return
+
+    if action in ("обнять", "погладить"):
+        target = message.reply_to_message
+        if target and target.from_user:
+            target_name = target.from_user.full_name or target.from_user.username or "тебя"
+        else:
+            target_name = "всех в чате"
+        if action == "обнять":
+            response = f"🫂 Зундамон крепко обнимает {target_name}, нанода 💚"
+        else:
+            response = f"🐾 Зундамон нежно гладит {target_name}, нанода 💚"
+        await message.reply(zunda_text(response))
+        return
+
+    if action in ("забыть", "очиститьпамять"):
+        if not is_admin(user_id):
+            await message.reply(zunda_text("❗ Очищать общую память чата может только администратор, нанода 🫛"))
+            return
+        db_execute("DELETE FROM ai_chat_history WHERE chat_id=?", (message.chat.id,))
+        db_commit()
+        await message.reply(zunda_text("🧹 Общая память ИИ этого чата очищена, начнём новую историю, нанода 💚"))
         return
 
     if action in ("монетка", "орел", "орёл"):
-        await message.answer(zunda_text(random.choice(["💲 Орёл, нанода 🫛", "💲 Решка, нанода 🫛"])))
+        await message.reply(zunda_text(random.choice(["💲 Орёл, нанода 🫛", "💲 Решка, нанода 🫛"])))
         return
 
     if action in ("ии", "ai"):
         if not arg:
-            await message.answer(zunda_text("❗ Напиши вопрос после команды: зунда ии привет 🫛"))
+            await message.reply(zunda_text("❗ Напиши вопрос после команды: зунда ии привет 🫛"))
         else:
-            await message.answer(await get_gemini_answer(arg))
+            speaker = message.from_user.full_name or message.from_user.username or "Участник"
+            answer = await get_gemini_answer(message.chat.id, arg, speaker)
+            # Отправляем именно reply на сообщение, в котором вызвали ИИ
+            await message.reply(answer)
         return
 
     if action in ("стоп",):
-        await message.answer(zunda_text("💚 Хорошо, остановились, нанода 🫛"))
+        await message.reply(zunda_text("💚 Хорошо, остановились, нанода 🫛"))
         return
 
     if action in ("арт", "арты"):
@@ -810,46 +957,46 @@ async def handle_message(message: Message, bot: Bot):
         )
         names = [row["key"].split(":", 1)[1] for row in rows]
         body = "\n".join(names) if names else "Пока нет, нанода 🫛"
-        await message.answer(zunda_text(f"💚 Сохранённые стикеры:\n{body}"))
+        await message.reply(zunda_text(f"💚 Сохранённые стикеры:\n{body}"))
         return
 
     if action == "установить":
         if not is_admin(user_id):
-            await message.answer(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
+            await message.reply(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
             return
         if not arg:
-            await message.answer(zunda_text("❗ Ответь на стикер командой: зунда установить НАЗВАНИЕ 🫛"))
+            await message.reply(zunda_text("❗ Ответь на стикер командой: зунда установить НАЗВАНИЕ 🫛"))
             return
         reply = message.reply_to_message
         if not reply or not reply.sticker:
-            await message.answer(zunda_text("❗ Нужно ответить именно на сообщение со стикером, нанода 🫛"))
+            await message.reply(zunda_text("❗ Нужно ответить именно на сообщение со стикером, нанода 🫛"))
             return
         sticker_name = arg.lower()
         set_setting("sticker:" + sticker_name, reply.sticker.file_id)
         await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
         saved = await save_catalog_to_disk()
         disk_note = " и на Яндекс Диск" if saved else ""
-        await message.answer(zunda_text(f"✅ Стикер «{arg}» сохранён{disk_note}, нанода 🫛"))
+        await message.reply(zunda_text(f"✅ Стикер «{arg}» сохранён{disk_note}, нанода 🫛"))
         return
 
     if action == "удалить" and arg.lower().startswith("стикер "):
         if not is_admin(user_id):
-            await message.answer(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
+            await message.reply(zunda_text("❗ Эта команда только для админов, нанода 🫛"))
             return
         name = arg.split(maxsplit=1)[1].strip().lower()
         db_execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
         db_commit()
         await save_catalog_to_disk()
-        await message.answer(zunda_text(f"✅ Стикер «{name}» удалён, нанода 🫛"))
+        await message.reply(zunda_text(f"✅ Стикер «{name}» удалён, нанода 🫛"))
         return
 
     if action == "добавить":
         if not is_admin(user_id):
-            await message.answer(zunda_text("❗ Добавлять материалы могут только админы, нанода 🫛"))
+            await message.reply(zunda_text("❗ Добавлять материалы могут только админы, нанода 🫛"))
             return
         parts = arg.split(maxsplit=2)
         if len(parts) < 2 or parts[0].lower() not in ("арт", "песню"):
-            await message.answer(
+            await message.reply(
                 zunda_text(
                     "❗ Формат: зунда добавить арт [редкость] НАЗВАНИЕ или "
                     "зунда добавить песню НАЗВАНИЕ 🫛"
@@ -867,7 +1014,7 @@ async def handle_message(message: Message, bot: Bot):
         else:
             name = " ".join(parts[1:]).strip()
         if not name:
-            await message.answer(zunda_text("❗ Укажи название материала после команды, нанода 🫛"))
+            await message.reply(zunda_text("❗ Укажи название материала после команды, нанода 🫛"))
             return
         reply = message.reply_to_message
         source_msg = reply or message
@@ -883,7 +1030,7 @@ async def handle_message(message: Message, bot: Bot):
             elif source_msg.document and (source_msg.document.mime_type or "").startswith("audio/"):
                 file_id = source_msg.document.file_id
         if not file_id:
-            await message.answer(
+            await message.reply(
                 zunda_text("❗ Прикрепи фото или аудио с подписью команды либо ответь на них, нанода 🫛")
             )
             return
@@ -916,23 +1063,23 @@ async def handle_message(message: Message, bot: Bot):
         if archive_msg_id:
             cloud_note += " + архив в ТГ"
         if kind == "art":
-            await message.answer(
+            await message.reply(
                 zunda_text(
                     f"✅ Арт «{name}» добавлен{cloud_note} "
                     f"(редкость: {rarity}, награда: {reward} 💲), нанода 🫛"
                 )
             )
         else:
-            await message.answer(zunda_text(f"✅ Песня «{name}» добавлена{cloud_note}, нанода 🫛"))
+            await message.reply(zunda_text(f"✅ Песня «{name}» добавлена{cloud_note}, нанода 🫛"))
         return
 
     if action == "редкость":
         if not is_admin(user_id):
-            await message.answer(zunda_text("❗ Назначать редкость могут только админы, нанода 🫛"))
+            await message.reply(zunda_text("❗ Назначать редкость могут только админы, нанода 🫛"))
             return
         parts = arg.rsplit(maxsplit=1)
         if len(parts) != 2 or parts[1].lower() not in RARITIES:
-            await message.answer(
+            await message.reply(
                 zunda_text("❗ Формат: зунда редкость НАЗВАНИЕ обычный/необычный/редкий/эпический/легендарный 🫛")
             )
             return
@@ -946,51 +1093,51 @@ async def handle_message(message: Message, bot: Bot):
         db_commit()
         if rowcount:
             await save_catalog_to_disk()
-            await message.answer(
+            await message.reply(
                 zunda_text(f"✅ Арту «{name}» назначена редкость «{rarity}» (+{reward} 💲), нанода 🫛")
             )
         else:
-            await message.answer(zunda_text("❗ Арт с таким названием не найден, нанода 🫛"))
+            await message.reply(zunda_text("❗ Арт с таким названием не найден, нанода 🫛"))
         return
 
     if action == "удалить":
         if not is_admin(user_id):
-            await message.answer(zunda_text("❗ Удалять материалы могут только админы, нанода 🫛"))
+            await message.reply(zunda_text("❗ Удалять материалы могут только админы, нанода 🫛"))
             return
         parts = arg.split(maxsplit=1)
         if len(parts) != 2 or parts[0].lower() not in ("арт", "песню"):
-            await message.answer(zunda_text("❗ Формат: зунда удалить арт НАЗВАНИЕ или зунда удалить песню НАЗВАНИЕ 🫛"))
+            await message.reply(zunda_text("❗ Формат: зунда удалить арт НАЗВАНИЕ или зунда удалить песню НАЗВАНИЕ 🫛"))
             return
         kind = "art" if parts[0].lower() == "арт" else "song"
         rowcount = db_execute("DELETE FROM media WHERE kind=? AND lower(name)=lower(?)", (kind, parts[1]))
         db_commit()
         if rowcount:
             await save_catalog_to_disk()
-            await message.answer(zunda_text("✅ Материал удалён, нанода 🫛"))
+            await message.reply(zunda_text("✅ Материал удалён, нанода 🫛"))
         else:
-            await message.answer(zunda_text("❗ Материал не найден, нанода 🫛"))
+            await message.reply(zunda_text("❗ Материал не найден, нанода 🫛"))
         return
 
     if action in ("реп", "репутация"):
         if not message.reply_to_message or not message.reply_to_message.from_user:
-            await message.answer(zunda_text("❗ Ответь на сообщение пользователя командой: зунда реп 🫛"))
+            await message.reply(zunda_text("❗ Ответь на сообщение пользователя командой: зунда реп 🫛"))
             return
         target_id = message.reply_to_message.from_user.id
         if target_id == user_id:
-            await message.answer(zunda_text("❗ Себе репутацию поднимать нельзя, нанода 🫛"))
+            await message.reply(zunda_text("❗ Себе репутацию поднимать нельзя, нанода 🫛"))
             return
         ensure_user(target_id, message.reply_to_message.from_user.username or "")
         db_execute("UPDATE users SET reputation=reputation+1 WHERE user_id=?", (target_id,))
         db_commit()
-        await message.answer(zunda_text("💚 Репутация повышена, нанода 🫛"))
+        await message.reply(zunda_text("💚 Репутация повышена, нанода 🫛"))
         return
 
     sticker_id = get_setting("sticker:" + action.lower())
     if sticker_id:
-        await message.answer_sticker(sticker_id)
+        await message.reply_sticker(sticker_id)
         return
 
-    await message.answer(zunda_text("❗ Не знаю такую команду, напиши «зунда помощь», нанода 🫛"))
+    await message.reply(zunda_text("❗ Не знаю такую команду, напиши «зунда помощь», нанода 🫛"))
 
 
 async def main():
@@ -1008,8 +1155,30 @@ async def main():
     dp = Dispatcher()
     dp.message.register(handle_message, F.text | F.caption)
     try:
-        await dp.start_polling(bot)
+        logging.info("Запускаю Telegram long polling")
+        # aiogram самостоятельно повторяет getUpdates при сетевых ошибках;
+        # увеличиваем интервал backoff, чтобы не долбить Telegram при аварии сети.
+        await dp.start_polling(
+            bot,
+            polling_timeout=30,
+            backoff_config=BackoffConfig(
+                min_delay=1.0,
+                max_delay=30.0,
+                factor=1.5,
+                jitter=0.2,
+            ),
+            handle_as_tasks=True,
+            handle_signals=True,
+            close_bot_session=False,
+        )
+    except asyncio.CancelledError:
+        logging.info("Polling отменён — завершаю работу")
+        raise
+    except Exception:
+        logging.exception("Polling завершился с критической ошибкой")
+        raise
     finally:
+        logging.info("Закрываю ресурсы бота")
         await bot.session.close()
         db_close()
 
