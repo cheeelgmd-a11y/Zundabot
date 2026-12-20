@@ -1137,7 +1137,7 @@ async def handle_message(message: Message, bot: Bot):
         await message.reply_sticker(sticker_id)
         return
 
-    await message.reply(zunda_text("❗ Не знаю такую команду, напиши «зунда помощь», нанода 🫛"))
+    return
 
 
 async def main():
