@@ -1140,24 +1140,58 @@ async def handle_message(message: Message, bot: Bot):
     await message.reply(zunda_text("❗ Не знаю такую команду, напиши «зунда помощь», нанода 🫛"))
 
 
+async def start_health_server():
+    from aiohttp import web
+
+    async def health(_request):
+        return web.json_response({
+            "status": "ok",
+            "service": "zundamon"
+        })
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+
+    port = int(os.getenv("PORT", "10000"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+    logging.info("Health server запущен на порту %s", port)
+    return runner
+
+
 async def main():
     global _bot_user_id
+
     if not BOT_TOKEN:
         raise RuntimeError("Не задан BOT_TOKEN в переменных окружения")
+
     init_db()
     await restore_catalog_from_disk()
 
     bot = Bot(token=BOT_TOKEN)
-    me = await bot.get_me()
-    _bot_user_id = me.id
-    logging.info("Бот @%s (ID %s) запущен, админов: %s", me.username, me.id, len(ADMIN_IDS))
+    health_runner = None
 
-    dp = Dispatcher()
-    dp.message.register(handle_message, F.text | F.caption)
     try:
+        health_runner = await start_health_server()
+
+        me = await bot.get_me()
+        _bot_user_id = me.id
+
+        logging.info(
+            "Бот @%s (ID %s) запущен, админов: %s",
+            me.username, me.id, len(ADMIN_IDS)
+        )
+
+        dp = Dispatcher()
+        dp.message.register(handle_message, F.text | F.caption)
+
         logging.info("Запускаю Telegram long polling")
-        # aiogram самостоятельно повторяет getUpdates при сетевых ошибках;
-        # увеличиваем интервал backoff, чтобы не долбить Telegram при аварии сети.
+
         await dp.start_polling(
             bot,
             polling_timeout=30,
@@ -1171,18 +1205,24 @@ async def main():
             handle_signals=True,
             close_bot_session=False,
         )
+
     except asyncio.CancelledError:
         logging.info("Polling отменён — завершаю работу")
         raise
+
     except Exception:
         logging.exception("Polling завершился с критической ошибкой")
         raise
+
     finally:
         logging.info("Закрываю ресурсы бота")
+
+        if health_runner is not None:
+            await health_runner.cleanup()
+
         await bot.session.close()
         db_close()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-
