@@ -50,7 +50,6 @@ def is_admin(user_id: int) -> bool:
 
 
 def zunda_text(text: str) -> str:
-    # Убираем точки в конце предложений и строк, сохраняя многоточия и URL-подобные места
     cleaned = re.sub(r"(?<!\.)\.(?=\s|$|\n)", "", text)
     lines = [line.rstrip() for line in cleaned.splitlines()]
     return "\n".join(lines).strip()
@@ -705,8 +704,8 @@ async def handle_message(message: Message, bot: Bot):
                 "зунда монетка — орёл или решка\n"
                 "зунда реп [ответ на сообщение] — репутация 💚\n"
                 "зунда синк — скачать каталог с Яндекс Диска (админ) ✅\n"
-                "зунда добавить арт [редкость] НАЗВАНИЕ — добавить арт (админ)\n"
-                "зунда добавить песню НАЗВАНИЕ — добавить песню (админ)\n"
+                "зунда добавить арт [редкость] НАЗВАНИЕ — фото с подписью или ответ (админ)\n"
+                "зунда добавить песню НАЗВАНИЕ — аудио с подписью или ответ (админ)\n"
                 "зунда редкость НАЗВАНИЕ РЕДКОСТЬ — редкость арта (админ)\n"
                 "зунда удалить арт НАЗВАНИЕ — удалить арт (админ)\n"
                 "зунда удалить песню НАЗВАНИЕ — удалить песню (админ)\n"
@@ -867,24 +866,24 @@ async def handle_message(message: Message, bot: Bot):
             await message.answer(zunda_text("❗ Укажи название материала после команды, нанода 🫛"))
             return
         reply = message.reply_to_message
-        if not reply:
-            await message.answer(zunda_text("❗ Ответь командой на фото или аудио, нанода 🫛"))
-            return
+        source_msg = reply or message
         file_id = None
         if kind == "art":
-            if reply.photo:
-                file_id = reply.photo[-1].file_id
-            elif reply.document and (reply.document.mime_type or "").startswith("image/"):
-                file_id = reply.document.file_id
+            if source_msg.photo:
+                file_id = source_msg.photo[-1].file_id
+            elif source_msg.document and (source_msg.document.mime_type or "").startswith("image/"):
+                file_id = source_msg.document.file_id
         else:
-            if reply.audio:
-                file_id = reply.audio.file_id
-            elif reply.document and (reply.document.mime_type or "").startswith("audio/"):
-                file_id = reply.document.file_id
+            if source_msg.audio:
+                file_id = source_msg.audio.file_id
+            elif source_msg.document and (source_msg.document.mime_type or "").startswith("audio/"):
+                file_id = source_msg.document.file_id
         if not file_id:
-            await message.answer(zunda_text("❗ Не нашёл подходящий файл в сообщении, нанода 🫛"))
+            await message.answer(
+                zunda_text("❗ Прикрепи фото или аудио с подписью команды либо ответь на них, нанода 🫛")
+            )
             return
-        archive_msg_id = await archive_message_to_channel(bot, reply, f"{kind}:{name}")
+        archive_msg_id = await archive_message_to_channel(bot, source_msg, f"{kind}:{name}")
         if USE_POSTGRES:
             db_execute(
                 "INSERT INTO media(kind,name,file_id,owner_id,rarity,reward,archive_message_id) VALUES(?,?,?,?,?,?,?) "
@@ -982,7 +981,6 @@ async def handle_message(message: Message, bot: Bot):
         await message.answer(zunda_text("💚 Репутация повышена, нанода 🫛"))
         return
 
-    # Вызов сохранённого стикера: зунда <название>
     sticker_id = get_setting("sticker:" + action.lower())
     if sticker_id:
         await message.answer_sticker(sticker_id)
@@ -1014,8 +1012,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-
-
-
