@@ -8,7 +8,7 @@ import sqlite3
 import xml.etree.ElementTree as ET
 from datetime import date
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse, parse_qs
 
 import aiohttp
 from aiogram import Bot, Dispatcher
@@ -24,10 +24,7 @@ DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
 YANDEX_DISK_TOKEN = os.getenv("YANDEX_DISK_TOKEN", "").strip()
-YANDEX_DISK_PATH = os.getenv(
-    "YANDEX_DISK_PATH",
-    "app:/zundamon/catalog.json"
-).strip()
+YANDEX_DISK_PATH = os.getenv("YANDEX_DISK_PATH", "app:/zundamon/catalog.json").strip()
 YANDEX_DISK_API = "https://cloud-api.yandex.net/v1/disk/resources"
 
 STORAGE_CHANNEL_RAW = os.getenv("STORAGE_CHANNEL_ID", "").strip()
@@ -84,9 +81,10 @@ _bot_user_id: int | None = None
 
 _yd_lock = asyncio.Lock()
 _ai_chat_locks: dict[int, asyncio.Lock] = {}
-
-# Состояния мини-игр отдельно для каждого чата.
 _game_states: dict[int, dict[str, Any]] = {}
+
+# Акинатор: отдельная игра для каждого участника в каждом чате.
+_akinator_states: dict[tuple[int, int], dict[str, Any]] = {}
 
 
 def get_ai_chat_lock(chat_id: int) -> asyncio.Lock:
@@ -253,6 +251,21 @@ def init_db():
                 ON ai_chat_history(chat_id, id DESC)
             """)
             cur.execute("""
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id BIGSERIAL PRIMARY KEY,
+                    chat_id BIGINT NOT NULL,
+                    user_id BIGINT NOT NULL,
+                    username TEXT DEFAULT '',
+                    full_name TEXT DEFAULT '',
+                    content TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cur.execute("""
+                CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id_id
+                ON chat_messages(chat_id, id DESC)
+            """)
+            cur.execute("""
                 ALTER TABLE media
                 ADD COLUMN IF NOT EXISTS archive_message_id BIGINT DEFAULT 0
             """)
@@ -308,13 +321,25 @@ def init_db():
 
         CREATE INDEX IF NOT EXISTS idx_ai_chat_history_chat_id_id
         ON ai_chat_history(chat_id, id DESC);
+
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT DEFAULT '',
+            full_name TEXT DEFAULT '',
+            content TEXT NOT NULL,
+            created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id_id
+        ON chat_messages(chat_id, id DESC);
     """)
 
     columns = {
         row["name"]
         for row in conn.execute("PRAGMA table_info(media)").fetchall()
     }
-
     if "rarity" not in columns:
         conn.execute("ALTER TABLE media ADD COLUMN rarity TEXT DEFAULT 'Обычный'")
     if "reward" not in columns:
@@ -340,10 +365,7 @@ def ensure_user(user_id: int, username: str = ""):
         """, (user_id, username or ""))
 
     if username:
-        db_execute(
-            "UPDATE users SET username=? WHERE user_id=?",
-            (username, user_id)
-        )
+        db_execute("UPDATE users SET username=? WHERE user_id=?", (username, user_id))
     db_commit()
 
 
@@ -367,6 +389,392 @@ def set_setting(key: str, value: str):
         """, (key, value))
     db_commit()
 
+
+# =========================
+# СОХРАНЕНИЕ СООБЩЕНИЙ ЧАТА
+# =========================
+
+def save_chat_message(message: Message, content: str) -> int | None:
+    """Сохраняет обычное сообщение участника для последующего пересказа."""
+    if not message.from_user or not content.strip():
+        return None
+
+    db_execute("""
+        INSERT INTO chat_messages(
+            chat_id, user_id, username, full_name, content
+        )
+        VALUES(?, ?, ?, ?, ?)
+    """, (
+        message.chat.id,
+        message.from_user.id,
+        message.from_user.username or "",
+        message.from_user.full_name or "",
+        content.strip()[:4000]
+    ))
+    row = db_fetchone("SELECT MAX(id) AS id FROM chat_messages WHERE chat_id=?", (message.chat.id,))
+    db_commit()
+    return int(row["id"]) if row and row["id"] is not None else None
+
+
+def get_chat_messages_after_user_last_message(
+    chat_id: int,
+    user_id: int,
+    limit: int = 150
+) -> list[dict[str, Any]]:
+    """
+    Берёт сообщения после последнего сохранённого сообщения заказчика.
+    Саму команду пересказа мы в таблицу не сохраняем.
+    """
+    last_user_message = db_fetchone("""
+        SELECT id FROM chat_messages
+        WHERE chat_id=? AND user_id=?
+        ORDER BY id DESC LIMIT 1
+    """, (chat_id, user_id))
+
+    if last_user_message:
+        last_id = int(last_user_message["id"])
+        rows = db_fetchall("""
+            SELECT username, full_name, content
+            FROM chat_messages
+            WHERE chat_id=? AND id>?
+            ORDER BY id ASC LIMIT ?
+        """, (chat_id, last_id, limit))
+        return rows
+
+    return db_fetchall("""
+        SELECT username, full_name, content
+        FROM chat_messages
+        WHERE chat_id=?
+        ORDER BY id DESC LIMIT ?
+    """, (chat_id, limit))
+
+
+async def call_gemini_text(system_prompt: str, user_prompt: str, max_tokens: int = 1200) -> str:
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Не задан GEMINI_API_KEY")
+
+    from openai import AsyncOpenAI
+
+    async with AsyncOpenAI(
+        api_key=GEMINI_API_KEY,
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        timeout=60.0,
+        max_retries=2
+    ) as client:
+        response = await client.chat.completions.create(
+            model=GEMINI_MODEL,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt}
+            ],
+            max_tokens=max_tokens
+        )
+
+    content = response.choices[0].message.content if response.choices else ""
+    if not content or not str(content).strip():
+        raise RuntimeError("Gemini вернул пустой ответ")
+    return zunda_text(str(content))
+
+
+async def summarize_chat(message: Message):
+    if not GEMINI_API_KEY:
+        await message.reply("❗ Для пересказа нужен GEMINI_API_KEY, нанода 🫛")
+        return
+
+    rows = get_chat_messages_after_user_last_message(
+        message.chat.id,
+        message.from_user.id if message.from_user else 0
+    )
+
+    if not rows:
+        await message.reply(
+            "💚 Пока нет сообщений для пересказа. "
+            "Напишите немного в чате, а потом повторите команду, нанода 🫛"
+        )
+        return
+
+    lines = []
+    for row in rows:
+        name = row["full_name"] or row["username"] or "Участник"
+        lines.append(f"{name}: {row['content']}")
+
+    transcript = "\n".join(lines)[:30000]
+
+    try:
+        summary = await call_gemini_text(
+            "Ты помощник, который кратко и точно пересказывает переписки. "
+            "Выделяй главные темы, решения, вопросы и важные договорённости. "
+            "Не выдумывай факты. Не приписывай слова не тем участникам. "
+            "Пиши по-русски, понятно и структурированно.",
+            "Перескажи эту переписку. Если сообщений мало, просто кратко "
+            "объясни, о чём говорили:\n\n" + transcript,
+            max_tokens=1300
+        )
+        await message.reply(zunda_text("📝 Пересказ чата:\n\n" + summary))
+    except Exception:
+        logging.exception("Ошибка пересказа чата")
+        await message.reply("❗ Не получилось пересказать чат. Проверь настройки ИИ, нанода 🫛")
+
+
+# =========================
+# ПЕРЕСКАЗ ВИДЕО YOUTUBE
+# =========================
+
+def extract_youtube_video_id(url: str) -> str | None:
+    try:
+        parsed = urlparse(url.strip())
+        host = parsed.netloc.lower().replace("www.", "")
+
+        if host == "youtu.be":
+            video_id = parsed.path.strip("/").split("/")[0]
+            return video_id or None
+
+        if host in ("youtube.com", "m.youtube.com", "music.youtube.com"):
+            if parsed.path == "/watch":
+                return parse_qs(parsed.query).get("v", [None])[0]
+            match = re.match(r"^/(shorts|embed|live)/([^/?]+)", parsed.path)
+            if match:
+                return match.group(2)
+    except Exception:
+        return None
+
+    return None
+
+
+def fetch_youtube_transcript(video_id: str) -> str:
+    """
+    Поддерживает актуальный youtube-transcript-api и старый API.
+    Функция синхронная, вызывается через asyncio.to_thread.
+    """
+    from youtube_transcript_api import YouTubeTranscriptApi
+
+    # Новый интерфейс библиотеки
+    try:
+        api = YouTubeTranscriptApi()
+        transcript = api.fetch(video_id, languages=["ru", "en"])
+        snippets = getattr(transcript, "snippets", transcript)
+        parts = []
+        for item in snippets:
+            if isinstance(item, dict):
+                text = item.get("text", "")
+            else:
+                text = getattr(item, "text", "")
+            if text:
+                parts.append(str(text))
+        if parts:
+            return " ".join(parts)
+    except Exception:
+        pass
+
+    # Совместимость со старым интерфейсом
+    try:
+        result = YouTubeTranscriptApi.get_transcript(
+            video_id,
+            languages=["ru", "en"]
+        )
+        return " ".join(
+            str(item.get("text", ""))
+            for item in result
+            if item.get("text")
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            "Не удалось получить субтитры. Возможно, они отключены "
+            "или видео недоступно для получения транскрипта."
+        ) from exc
+
+
+async def summarize_video_url(url: str) -> str:
+    if not GEMINI_API_KEY:
+        return "❗ Для пересказа видео нужен GEMINI_API_KEY, нанода 🫛"
+
+    video_id = extract_youtube_video_id(url)
+    if not video_id:
+        return (
+            "❗ Пока я умею пересказывать YouTube-ссылки. "
+            "Проверь ссылку и попробуй снова, нанода 🫛"
+        )
+
+    try:
+        transcript = await asyncio.to_thread(fetch_youtube_transcript, video_id)
+        transcript = re.sub(r"\s+", " ", transcript).strip()
+
+        if len(transcript) < 100:
+            return (
+                "❗ В субтитрах слишком мало текста для пересказа. "
+                "Возможно, видео почти без речи, нанода 🫛"
+            )
+
+        transcript = transcript[:45000]
+
+        summary = await call_gemini_text(
+            "Ты анализируешь расшифровку видеоролика. "
+            "Составь точный и полезный пересказ на русском языке. "
+            "Выдели основную мысль, ключевые моменты и выводы. "
+            "Не добавляй того, чего нет в расшифровке. "
+            "Если текст обрывается, не делай вид, что просмотрел весь ролик.",
+            "Перескажи видео по его субтитрам:\n\n" + transcript,
+            max_tokens=1500
+        )
+        return zunda_text("🎬 Пересказ видео:\n\n" + summary)
+
+    except ImportError:
+        return (
+            "❗ Не установлен youtube-transcript-api. "
+            "Добавь его в requirements.txt, нанода 🫛"
+        )
+    except Exception as exc:
+        logging.exception("Ошибка пересказа YouTube-видео")
+        return zunda_text(f"❗ Не удалось пересказать видео: {str(exc)[:250]}")
+
+
+# =========================
+# АКИНАТОР
+# =========================
+
+async def get_akinator_step(state: dict[str, Any]) -> dict[str, str]:
+    answers = state.get("answers", [])
+    history = "\n".join(
+        f"Вопрос: {item['question']}\nОтвет: {item['answer']}"
+        for item in answers
+    ) or "Ответов пока нет"
+
+    prompt = (
+        "Ты играешь в Акинатора. Твоя задача — угадать персонажа, "
+        "которого загадал пользователь. Персонаж может быть реальным "
+        "человеком, вымышленным героем, животным или предметом.\n"
+        "Задавай по одному полезному вопросу, на который можно ответить "
+        "да, нет, не знаю, скорее да или скорее нет.\n"
+        "После достаточного количества ответов попробуй угадать.\n"
+        "Верни СТРОГО JSON без Markdown:\n"
+        '{"type":"question","text":"Твой вопрос?"}\n'
+        "или\n"
+        '{"type":"guess","text":"Это ...?"}\n'
+        "Не задавай вопрос, на который уже ответили. "
+        "Если ответов 10 или больше, предпочитай догадку.\n\n"
+        f"Количество ответов: {len(answers)}\n"
+        f"История:\n{history}"
+    )
+
+    raw = await call_gemini_text(
+        "Ты — движок игры Акинатор. Отвечай только корректным JSON.",
+        prompt,
+        max_tokens=250
+    )
+
+    # Убираем возможные Markdown-ограждения.
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+
+    try:
+        data = json.loads(raw)
+        kind = str(data.get("type", "question")).lower()
+        text = str(data.get("text", "")).strip()
+        if kind not in ("question", "guess") or not text:
+            raise ValueError("Некорректный ответ модели")
+        return {"type": kind, "text": text}
+    except Exception:
+        logging.warning("Акинатор получил некорректный JSON: %s", raw)
+        return {
+            "type": "question",
+            "text": "Персонаж существует в реальном мире?"
+        }
+
+
+async def start_akinator(message: Message):
+    if not message.from_user:
+        return
+
+    if not GEMINI_API_KEY:
+        await message.reply("❗ Для Акинатора нужен GEMINI_API_KEY, нанода 🫛")
+        return
+
+    key = (message.chat.id, message.from_user.id)
+    state = {"answers": [], "last_question": ""}
+    _akinator_states[key] = state
+
+    try:
+        step = await get_akinator_step(state)
+        state["last_question"] = step["text"]
+        await message.reply(
+            "🧞 Зундамон начинает угадывать!\n\n"
+            + step["text"]
+            + "\n\n"
+            "Отвечай: зунда да / зунда нет / зунда не знаю\n"
+            "Можно также: зунда скорее да / зунда скорее нет\n"
+            "Остановить игру: зунда акинатор стоп"
+        )
+    except Exception:
+        logging.exception("Не удалось запустить Акинатора")
+        _akinator_states.pop(key, None)
+        await message.reply("❗ Акинатор сейчас не отвечает, попробуй позже, нанода 🫛")
+
+
+async def akinator_answer(message: Message, answer: str):
+    if not message.from_user:
+        return
+
+    key = (message.chat.id, message.from_user.id)
+    state = _akinator_states.get(key)
+
+    if not state:
+        await message.reply("❗ Сначала начни игру: зунда акинатор 🫛")
+        return
+
+    normalized = answer.strip().lower()
+    aliases = {
+        "да": "Да",
+        "нет": "Нет",
+        "не знаю": "Не знаю",
+        "незнаю": "Не знаю",
+        "скорее да": "Скорее да",
+        "скорее нет": "Скорее нет",
+        "возможно": "Не знаю",
+    }
+
+    if normalized not in aliases:
+        await message.reply(
+            "❗ Ответь «да», «нет», «не знаю», "
+            "«скорее да» или «скорее нет», нанода 🫛"
+        )
+        return
+
+    if not state.get("last_question"):
+        await message.reply("❗ Начни новую игру: зунда акинатор 🫛")
+        _akinator_states.pop(key, None)
+        return
+
+    state["answers"].append({
+        "question": state["last_question"],
+        "answer": aliases[normalized]
+    })
+
+    try:
+        step = await get_akinator_step(state)
+
+        if step["type"] == "guess":
+            state["last_question"] = step["text"]
+            await message.reply(
+                "🧞 Кажется, я догадалась!\n\n"
+                + step["text"]
+                + "\n\n"
+                "Если угадала — напиши «зунда да»\n"
+                "Если нет — напиши «зунда нет»"
+            )
+        else:
+            state["last_question"] = step["text"]
+            await message.reply(
+                "🧞 " + step["text"]
+                + "\n\n"
+                "Ответь: зунда да / зунда нет / зунда не знаю"
+            )
+    except Exception:
+        logging.exception("Ошибка хода Акинатора")
+        await message.reply("❗ Не получилось продолжить игру, попробуй ещё раз, нанода 🫛")
+
+
+# =========================
+# ЯНДЕКС ДИСК
+# =========================
 
 def build_disk_payload() -> dict[str, Any]:
     media_rows = db_fetchall("""
@@ -408,7 +816,6 @@ def build_disk_payload() -> dict[str, Any]:
         row["key"].split(":", 1)[1]: row["value"]
         for row in sticker_rows
     }
-
     return {"version": 1, "media": media_items, "stickers": stickers}
 
 
@@ -428,8 +835,7 @@ def apply_disk_payload(payload: dict[str, Any]):
         if USE_POSTGRES:
             db_execute("""
                 INSERT INTO media(
-                    kind, name, file_id, owner_id,
-                    rarity, reward, archive_message_id
+                    kind, name, file_id, owner_id, rarity, reward, archive_message_id
                 )
                 VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(kind, name) DO UPDATE SET
@@ -446,8 +852,7 @@ def apply_disk_payload(payload: dict[str, Any]):
         else:
             db_execute("""
                 INSERT INTO media(
-                    kind, name, file_id, owner_id,
-                    rarity, reward, archive_message_id
+                    kind, name, file_id, owner_id, rarity, reward, archive_message_id
                 )
                 VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(kind, name) DO UPDATE SET
@@ -466,14 +871,12 @@ def apply_disk_payload(payload: dict[str, Any]):
             "SELECT id FROM media WHERE kind=? AND lower(name)=lower(?)",
             (kind, name)
         )
-
         if media_row:
             for uid in item.get("claimed_by") or []:
                 try:
                     uid_int = int(uid)
                 except (TypeError, ValueError):
                     continue
-
                 ensure_user(uid_int, "")
                 if USE_POSTGRES:
                     db_execute("""
@@ -489,7 +892,6 @@ def apply_disk_payload(payload: dict[str, Any]):
     for sticker_name, sticker_file_id in (payload.get("stickers") or {}).items():
         if sticker_name and sticker_file_id:
             set_setting("sticker:" + str(sticker_name).lower(), str(sticker_file_id))
-
     db_commit()
 
 
@@ -507,11 +909,9 @@ def _parent_disk_paths(file_path: str) -> list[str]:
     parts = rest.split("/")[:-1]
     paths = []
     cur = ""
-
     for part in parts:
         cur = f"{cur}/{part}" if cur else part
         paths.append(prefix + cur)
-
     return paths
 
 
@@ -543,9 +943,7 @@ async def download_catalog_from_disk() -> dict[str, Any] | None:
             if resp.status == 404:
                 return None
             if resp.status != 200:
-                raise RuntimeError(
-                    f"Яндекс Диск download {resp.status}: {await resp.text()}"
-                )
+                raise RuntimeError(f"Яндекс Диск download {resp.status}: {await resp.text()}")
             data = await resp.json()
             href = data.get("href")
             if not href:
@@ -554,8 +952,7 @@ async def download_catalog_from_disk() -> dict[str, Any] | None:
         async with session.get(href) as file_resp:
             if file_resp.status != 200:
                 raise RuntimeError(
-                    f"Яндекс Диск file fetch {file_resp.status}: "
-                    f"{await file_resp.text()}"
+                    f"Яндекс Диск file fetch {file_resp.status}: {await file_resp.text()}"
                 )
             parsed = json.loads(await file_resp.text())
             return parsed if isinstance(parsed, dict) else None
@@ -565,14 +962,11 @@ async def upload_catalog_to_disk(payload: dict[str, Any]):
     if not yd_enabled():
         return
 
-    raw_bytes = json.dumps(
-        payload, ensure_ascii=False, indent=2
-    ).encode("utf-8")
-
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     timeout = aiohttp.ClientTimeout(total=25)
+
     async with aiohttp.ClientSession(timeout=timeout) as session:
         await _ensure_disk_parent_dirs(session)
-
         async with session.get(
             f"{YANDEX_DISK_API}/upload",
             params={"path": YANDEX_DISK_PATH, "overwrite": "true"},
@@ -580,8 +974,7 @@ async def upload_catalog_to_disk(payload: dict[str, Any]):
         ) as resp:
             if resp.status != 200:
                 raise RuntimeError(
-                    f"Яндекс Диск upload link {resp.status}: "
-                    f"{await resp.text()}"
+                    f"Яндекс Диск upload link {resp.status}: {await resp.text()}"
                 )
             data = await resp.json()
             href = data.get("href")
@@ -591,8 +984,7 @@ async def upload_catalog_to_disk(payload: dict[str, Any]):
         async with session.put(href, data=raw_bytes) as put_resp:
             if put_resp.status not in (200, 201, 202):
                 raise RuntimeError(
-                    f"Яндекс Диск PUT {put_resp.status}: "
-                    f"{await put_resp.text()}"
+                    f"Яндекс Диск PUT {put_resp.status}: {await put_resp.text()}"
                 )
 
 
@@ -620,7 +1012,6 @@ async def restore_catalog_from_disk() -> bool:
             if not payload:
                 logging.info("На Яндекс Диске пока нет файла %s", YANDEX_DISK_PATH)
                 return False
-
             apply_disk_payload(payload)
             logging.info(
                 "Каталог восстановлен: медиа=%s, стикеров=%s",
@@ -647,14 +1038,9 @@ async def is_storage_channel_valid(bot: Bot) -> bool:
     return True
 
 
-async def archive_message_to_channel(
-    bot: Bot,
-    source_message: Message,
-    tag: str
-) -> int:
+async def archive_message_to_channel(bot: Bot, source_message: Message, tag: str) -> int:
     if not await is_storage_channel_valid(bot):
         return 0
-
     try:
         copied = await bot.copy_message(
             chat_id=STORAGE_CHANNEL_ID,
@@ -692,14 +1078,12 @@ def add_ai_chat_message(chat_id: int, role: str, content: str):
         INSERT INTO ai_chat_history(chat_id, role, content)
         VALUES(?, ?, ?)
     """, (chat_id, role, content))
-
     db_execute("""
         DELETE FROM ai_chat_history
         WHERE chat_id=?
         AND id NOT IN (
             SELECT id FROM ai_chat_history
-            WHERE chat_id=?
-            ORDER BY id DESC LIMIT 100
+            WHERE chat_id=? ORDER BY id DESC LIMIT 100
         )
     """, (chat_id, chat_id))
     db_commit()
@@ -714,50 +1098,35 @@ def get_ai_chat_history(chat_id: int, limit: int = 24) -> list[dict[str, str]]:
     return rows
 
 
-async def get_gemini_answer(
-    chat_id: int,
-    prompt: str,
-    speaker_name: str
-) -> str:
+async def get_gemini_answer(chat_id: int, prompt: str, speaker_name: str) -> str:
     if not GEMINI_API_KEY:
-        return zunda_text(
-            "❗ ИИ пока не настроен, добавь GEMINI_API_KEY в Render, нанода 🫛"
-        )
+        return zunda_text("❗ ИИ пока не настроен, добавь GEMINI_API_KEY в Render, нанода 🫛")
 
     async with get_ai_chat_lock(chat_id):
         try:
             from openai import AsyncOpenAI
 
-            add_ai_chat_message(
-                chat_id, "user", f"{speaker_name}: {prompt}"
-            )
+            add_ai_chat_message(chat_id, "user", f"{speaker_name}: {prompt}")
             history = get_ai_chat_history(chat_id)
 
             messages = [{
                 "role": "system",
                 "content": (
-                    "Ты Зундамон — бодрый, дружелюбный дух-горошек "
-                    "из эдамаме 🫛. Ты общаешься в общем групповом чате "
-                    "и отвечаешь на сообщения участников. Учитывай историю "
-                    "разговора, помни, кто что сказал, не приписывай одному "
-                    "участнику слова другого. Отвечай естественно, дружелюбно "
-                    "и по теме. Отвечай по-русски от лица Зундамона. "
+                    "Ты Зундамон — бодрый, дружелюбный дух-горошек из эдамаме 🫛. "
+                    "Ты общаешься в общем групповом чате и отвечаешь участникам. "
+                    "Учитывай историю разговора, помни, кто что сказал. "
+                    "Отвечай по-русски, естественно и дружелюбно. "
                     "Используй только эти эмодзи: 💚✅🎉😎⚡🔥🌟✨🫛. "
-                    "Не используй другие эмодзи. Естественно вставляй "
-                    "«нанода» по смыслу. Пиши коротко: обычно 1–3 предложения. "
-                    "Не делай большие пустые промежутки между фразами. "
-                    "Не повторяй одну мысль. Подробно объясняй только если "
-                    "собеседник попросил. Не ставь точки в конце предложений."
+                    "Естественно вставляй «нанода» по смыслу. "
+                    "Пиши коротко: обычно 1–3 предложения. "
+                    "Не ставь точки в конце предложений."
                 )
             }]
             messages.extend(history)
 
             async with AsyncOpenAI(
                 api_key=GEMINI_API_KEY,
-                base_url=(
-                    "https://generativelanguage.googleapis.com/"
-                    "v1beta/openai/"
-                ),
+                base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
                 timeout=45.0,
                 max_retries=2
             ) as client:
@@ -766,14 +1135,9 @@ async def get_gemini_answer(
                     messages=messages
                 )
 
-            raw = (
-                response.choices[0].message.content
-                if response.choices else None
-            )
+            raw = response.choices[0].message.content if response.choices else None
             if not raw or not str(raw).strip():
-                return zunda_text(
-                    "❗ ИИ вернул пустой ответ, попробуй ещё раз, нанода 🫛"
-                )
+                return "❗ ИИ вернул пустой ответ, попробуй ещё раз, нанода 🫛"
 
             answer = zunda_text(str(raw))
             add_ai_chat_message(chat_id, "assistant", answer)
@@ -781,37 +1145,26 @@ async def get_gemini_answer(
 
         except ImportError:
             logging.exception("Не установлен пакет openai")
-            return zunda_text(
-                "❗ Модуль ИИ не установлен. Добавь openai в requirements.txt, нанода 🫛"
-            )
+            return "❗ Добавь openai в requirements.txt, нанода 🫛"
         except Exception as exc:
             status = getattr(exc, "status_code", None)
-            logging.exception(
-                "Gemini request failed (model=%s, status=%s)",
-                GEMINI_MODEL, status
-            )
-
+            logging.exception("Gemini request failed (model=%s, status=%s)", GEMINI_MODEL, status)
             if status in (401, 403):
-                return zunda_text("❗ Проверь GEMINI_API_KEY, нанода 🫛")
+                return "❗ Проверь GEMINI_API_KEY, нанода 🫛"
             if status == 404:
-                return zunda_text("❗ Модель Gemini не найдена, проверь GEMINI_MODEL, нанода 🫛")
+                return "❗ Модель Gemini не найдена, проверь GEMINI_MODEL, нанода 🫛"
             if status == 429:
-                return zunda_text("❗ У Gemini закончился лимит запросов, попробуй позже, нанода 🫛")
-            return zunda_text("❗ Не удалось связаться с ИИ, попробуй позже, нанода 🫛")
+                return "❗ У Gemini закончился лимит запросов, попробуй позже, нанода 🫛"
+            return "❗ Не удалось связаться с ИИ, попробуй позже, нанода 🫛"
 
 
 # =========================
-# НОВОСТИ — ТОЛЬКО ПО ЗАПРОСУ
+# НОВОСТИ
 # =========================
 
 async def get_news(topic: str = "") -> str:
     topic = topic.strip() or "главные новости"
-    url = (
-        "https://news.google.com/rss/search?q="
-        + quote(topic)
-        + "&hl=ru&gl=RU&ceid=RU:ru"
-    )
-
+    url = "https://news.google.com/rss/search?q=" + quote(topic) + "&hl=ru&gl=RU&ceid=RU:ru"
     timeout = aiohttp.ClientTimeout(total=15)
 
     try:
@@ -826,32 +1179,24 @@ async def get_news(topic: str = "") -> str:
 
         root = ET.fromstring(xml_data)
         items = root.findall(".//item")
-
         if not items:
             return "❗ По этой теме пока нет новостей, нанода 🫛"
 
         lines = [f"📰 Свежие новости: {topic}", ""]
-
         added = 0
         for item in items:
             title = (item.findtext("title") or "").strip()
             if not title:
                 continue
-
-            # Убираем название источника после последнего разделителя,
-            # если оно добавлено в заголовок RSS.
             title = re.sub(r"\s+-\s+[^-]+$", "", title).strip()
             lines.append(f"🌟 {title}")
             added += 1
-
             if added >= 6:
                 break
 
         if not added:
             return "❗ Не удалось найти заголовки новостей, нанода 🫛"
-
-        lines.append("")
-        lines.append("💚 Вот что интересного произошло, нанода 🫛")
+        lines.extend(["", "💚 Вот что интересного произошло, нанода 🫛"])
         return zunda_text("\n".join(lines))
 
     except asyncio.TimeoutError:
@@ -862,7 +1207,7 @@ async def get_news(topic: str = "") -> str:
 
 
 # =========================
-# ПОГОДА — ЗУНДА ПОГОДА ГОРОД
+# ПОГОДА
 # =========================
 
 async def get_weather(city: str) -> str:
@@ -871,18 +1216,11 @@ async def get_weather(city: str) -> str:
         return "❗ Напиши город: зунда погода Берлин 🫛"
 
     timeout = aiohttp.ClientTimeout(total=15)
-
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            # Находим координаты города через Open-Meteo Geocoding.
             async with session.get(
                 "https://geocoding-api.open-meteo.com/v1/search",
-                params={
-                    "name": city,
-                    "count": 1,
-                    "language": "ru",
-                    "format": "json"
-                }
+                params={"name": city, "count": 1, "language": "ru", "format": "json"}
             ) as response:
                 if response.status != 200:
                     return "❗ Не удалось найти город, попробуй позже, нанода 🫛"
@@ -893,8 +1231,7 @@ async def get_weather(city: str) -> str:
                 return f"❗ Не нашла город «{city}», проверь название, нанода 🫛"
 
             place = results[0]
-            latitude = place["latitude"]
-            longitude = place["longitude"]
+            latitude, longitude = place["latitude"], place["longitude"]
             city_name = place.get("name", city)
             country = place.get("country", "")
 
@@ -904,9 +1241,8 @@ async def get_weather(city: str) -> str:
                     "latitude": latitude,
                     "longitude": longitude,
                     "current": (
-                        "temperature_2m,relative_humidity_2m,"
-                        "apparent_temperature,is_day,precipitation,"
-                        "weather_code,wind_speed_10m"
+                        "temperature_2m,relative_humidity_2m,apparent_temperature,"
+                        "is_day,precipitation,weather_code,wind_speed_10m"
                     ),
                     "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
                     "forecast_days": 1,
@@ -919,67 +1255,44 @@ async def get_weather(city: str) -> str:
 
         current = weather_data.get("current", {})
         daily = weather_data.get("daily", {})
-
         code = current.get("weather_code", 0)
+
         descriptions = {
-            0: "ясно ☀️",
-            1: "преимущественно ясно 🌤️",
-            2: "переменная облачность ⛅",
-            3: "пасмурно ☁️",
-            45: "туман 🌫️",
-            48: "изморозь и туман 🌫️",
-            51: "слабая морось 🌦️",
-            53: "морось 🌦️",
-            55: "сильная морось 🌧️",
-            56: "ледяная морось 🌧️",
-            57: "сильная ледяная морось 🌧️",
-            61: "небольшой дождь 🌧️",
-            63: "дождь 🌧️",
-            65: "сильный дождь 🌧️",
-            66: "ледяной дождь 🌧️",
-            67: "сильный ледяной дождь 🌧️",
-            71: "небольшой снег ❄️",
-            73: "снег ❄️",
-            75: "сильный снегопад 🌨️",
-            77: "снежная крупа ❄️",
-            80: "ливневый дождь 🌦️",
-            81: "сильные ливни 🌧️",
-            82: "очень сильные ливни ⛈️",
-            85: "снежные заряды 🌨️",
-            86: "сильные снежные заряды 🌨️",
-            95: "гроза ⛈️",
-            96: "гроза с градом ⛈️",
-            99: "сильная гроза с градом ⛈️",
+            0: "ясно", 1: "преимущественно ясно", 2: "переменная облачность",
+            3: "пасмурно", 45: "туман", 48: "изморозь и туман",
+            51: "слабая морось", 53: "морось", 55: "сильная морось",
+            56: "ледяная морось", 57: "сильная ледяная морось",
+            61: "небольшой дождь", 63: "дождь", 65: "сильный дождь",
+            66: "ледяной дождь", 67: "сильный ледяной дождь",
+            71: "небольшой снег", 73: "снег", 75: "сильный снегопад",
+            77: "снежная крупа", 80: "ливневый дождь", 81: "сильные ливни",
+            82: "очень сильные ливни", 85: "снежные заряды",
+            86: "сильные снежные заряды", 95: "гроза",
+            96: "гроза с градом", 99: "сильная гроза с градом"
         }
-        description = descriptions.get(code, "неизвестные условия")
 
         temp = current.get("temperature_2m", "—")
         feels = current.get("apparent_temperature", "—")
         humidity = current.get("relative_humidity_2m", "—")
         wind = current.get("wind_speed_10m", "—")
         precipitation = current.get("precipitation", "—")
-
         maximum = (daily.get("temperature_2m_max") or ["—"])[0]
         minimum = (daily.get("temperature_2m_min") or ["—"])[0]
         rain_chance = (daily.get("precipitation_probability_max") or ["—"])[0]
 
-        place_text = city_name
-        if country:
-            place_text += f", {country}"
-
+        place_text = city_name + (f", {country}" if country else "")
         return zunda_text(
-            f"🌤️ Погода в городе {place_text}\n"
-            f"Сейчас: {description}\n"
-            f"🌡️ Температура: {temp}°C\n"
+            f"Погода в городе {place_text}\n"
+            f"Сейчас: {descriptions.get(code, 'неизвестные условия')}\n"
+            f"Температура: {temp}°C\n"
             f"Ощущается как: {feels}°C\n"
-            f"💧 Влажность: {humidity}%\n"
-            f"💨 Ветер: {wind} км/ч\n"
-            f"🌧️ Осадки сейчас: {precipitation} мм\n"
-            f"📈 Сегодня: от {minimum}°C до {maximum}°C\n"
+            f"Влажность: {humidity}%\n"
+            f"Ветер: {wind} км/ч\n"
+            f"Осадки сейчас: {precipitation} мм\n"
+            f"Сегодня: от {minimum}°C до {maximum}°C\n"
             f"Вероятность осадков: {rain_chance}%\n\n"
             f"💚 Вот такая погода, нанода 🫛"
         )
-
     except asyncio.TimeoutError:
         return "❗ Сервис погоды долго отвечает, попробуй позже, нанода 🫛"
     except Exception:
@@ -987,23 +1300,17 @@ async def get_weather(city: str) -> str:
         return "❗ Не удалось получить погоду, попробуй позже, нанода 🫛"
 
 
-async def send_media(
-    bot: Bot,
-    message: Message,
-    kind: str,
-    name: str = "",
-    allow_reward: bool = False
-):
+async def send_media(bot: Bot, message: Message, kind: str, name: str = "", allow_reward: bool = False):
     if name:
-        item = db_fetchone("""
-            SELECT * FROM media
-            WHERE kind=? AND lower(name)=lower(?)
-        """, (kind, name))
+        item = db_fetchone(
+            "SELECT * FROM media WHERE kind=? AND lower(name)=lower(?)",
+            (kind, name)
+        )
     else:
-        item = db_fetchone("""
-            SELECT * FROM media
-            WHERE kind=? ORDER BY RANDOM() LIMIT 1
-        """, (kind,))
+        item = db_fetchone(
+            "SELECT * FROM media WHERE kind=? ORDER BY RANDOM() LIMIT 1",
+            (kind,)
+        )
 
     if not item:
         await message.reply("❗ Пока таких материалов нет в библиотеке, нанода 🫛")
@@ -1011,19 +1318,13 @@ async def send_media(
 
     if kind == "art":
         reward_text = ""
-
         if allow_reward and message.from_user:
-            claimed = db_fetchone("""
-                SELECT 1 FROM media_claims
-                WHERE user_id=? AND media_id=?
-            """, (message.from_user.id, item["id"]))
-
+            claimed = db_fetchone(
+                "SELECT 1 FROM media_claims WHERE user_id=? AND media_id=?",
+                (message.from_user.id, item["id"])
+            )
             if not claimed:
-                ensure_user(
-                    message.from_user.id,
-                    message.from_user.username or ""
-                )
-
+                ensure_user(message.from_user.id, message.from_user.username or "")
                 if USE_POSTGRES:
                     db_execute("""
                         INSERT INTO media_claims(user_id, media_id)
@@ -1034,16 +1335,12 @@ async def send_media(
                         INSERT OR IGNORE INTO media_claims(user_id, media_id)
                         VALUES(?, ?)
                     """, (message.from_user.id, item["id"]))
-
                 db_execute(
                     "UPDATE users SET coins=coins+? WHERE user_id=?",
                     (item["reward"], message.from_user.id)
                 )
                 db_commit()
-
-                reward_text = (
-                    f"\n✅ Награда: +{item['reward']} 💲 зундамонет, нанода"
-                )
+                reward_text = f"\n✅ Награда: +{item['reward']} 💲 зундамонет, нанода"
                 schedule_disk_sync()
 
         await message.reply_photo(
@@ -1106,62 +1403,47 @@ TRIVIA_QUESTIONS = [
 
 async def start_trivia(message: Message):
     question = random.choice(TRIVIA_QUESTIONS)
-    _game_states[message.chat.id] = {
-        "type": "trivia",
-        "question": question
-    }
-
+    _game_states[message.chat.id] = {"type": "trivia", "question": question}
     options = "\n".join(question["options"])
-    await message.reply(
-        zunda_text(
-            f"🧠 Викторина от Зунды!\n\n"
-            f"{question['question']}\n\n"
-            f"{options}\n\n"
-            f"Напиши: зунда ответ НОМЕР\n"
-            f"Например: зунда ответ 2"
-        )
-    )
+    await message.reply(zunda_text(
+        f"🧠 Викторина от Зунды!\n\n{question['question']}\n\n{options}\n\n"
+        f"Напиши: зунда ответ НОМЕР\nНапример: зунда ответ 2"
+    ))
 
 
 async def trivia_answer(message: Message, answer_text: str):
     state = _game_states.get(message.chat.id)
-
     if not state or state.get("type") != "trivia":
         await message.reply("❗ Сначала начни викторину: зунда викторина 🫛")
         return
-
     try:
         answer = int(answer_text.strip())
     except ValueError:
         await message.reply("❗ Напиши номер варианта от 1 до 4, нанода 🫛")
         return
-
     if answer not in (1, 2, 3, 4):
         await message.reply("❗ Нужно выбрать номер от 1 до 4, нанода 🫛")
         return
 
     question = state["question"]
     del _game_states[message.chat.id]
-
-    if answer == question["answer"]:
-        result = "🎉 Правильно! Ты молодец, нанода 💚"
-    else:
-        result = (
-            f"❌ Не совсем! Правильный ответ: "
-            f"{question['answer']}, нанода"
-        )
-
-    await message.reply(
-        zunda_text(f"{result}\n💡 {question['explanation']}")
+    result = (
+        "🎉 Правильно! Ты молодец, нанода 💚"
+        if answer == question["answer"]
+        else f"❌ Не совсем! Правильный ответ: {question['answer']}, нанода"
     )
+    await message.reply(zunda_text(f"{result}\n💡 {question['explanation']}"))
 
 
 async def play_guess_number(message: Message, argument: str):
+    argument = argument.strip()
+    if argument.lower().startswith("число "):
+        argument = argument.split(maxsplit=1)[1]
+
     if not argument:
-        number = random.randint(1, 10)
         _game_states[message.chat.id] = {
             "type": "guess",
-            "number": number,
+            "number": random.randint(1, 10),
             "attempts": 3
         }
         await message.reply(
@@ -1172,18 +1454,12 @@ async def play_guess_number(message: Message, argument: str):
         return
 
     state = _game_states.get(message.chat.id)
-
     if not state or state.get("type") != "guess":
-        number = random.randint(1, 10)
-        _game_states[message.chat.id] = {
-            "type": "guess",
-            "number": number,
-            "attempts": 3
-        }
-        state = _game_states[message.chat.id]
+        await message.reply("❗ Сначала начни игру: зунда угадай число 🫛")
+        return
 
     try:
-        guess = int(argument.strip())
+        guess = int(argument)
     except ValueError:
         await message.reply("❗ Напиши число от 1 до 10, нанода 🫛")
         return
@@ -1202,36 +1478,24 @@ async def play_guess_number(message: Message, argument: str):
 
     if state["attempts"] <= 0:
         del _game_states[message.chat.id]
-        await message.reply(
-            f"😎 Попытки закончились! Я загадала число {number}, нанода 🫛"
-        )
+        await message.reply(f"😎 Попытки закончились! Я загадала число {number}, нанода 🫛")
         return
 
     hint = "Больше!" if guess < number else "Меньше!"
-    await message.reply(
-        f"🤔 {hint} Осталось попыток: {state['attempts']}, нанода 🫛"
-    )
+    await message.reply(f"🤔 {hint} Осталось попыток: {state['attempts']}, нанода 🫛")
 
 
 async def play_rps(message: Message, choice: str):
-    aliases = {
-        "камень": "камень",
-        "ножницы": "ножницы",
-        "бумага": "бумага",
-    }
     choice = choice.strip().lower()
-
-    if choice not in aliases:
+    if choice not in ("камень", "ножницы", "бумага"):
         await message.reply(
-            "✊ Выбери: зунда кнб камень, зунда кнб ножницы "
-            "или зунда кнб бумага"
+            "✊ Выбери: зунда кнб камень, зунда кнб ножницы или зунда кнб бумага"
         )
         return
 
     bot_choice = random.choice(["камень", "ножницы", "бумага"])
-
     if choice == bot_choice:
-        result = "Ничья! 🤝"
+        result = "Ничья!"
     elif (
         (choice == "камень" and bot_choice == "ножницы")
         or (choice == "ножницы" and bot_choice == "бумага")
@@ -1241,21 +1505,19 @@ async def play_rps(message: Message, choice: str):
     else:
         result = "Зунда победила! 😎"
 
-    await message.reply(
-        zunda_text(
-            f"✊ Ты: {choice}\n"
-            f"🫛 Зунда: {bot_choice}\n\n"
-            f"{result} Нанода!"
-        )
-    )
+    await message.reply(zunda_text(
+        f"✊ Ты: {choice}\n🫛 Зунда: {bot_choice}\n\n{result} Нанода!"
+    ))
 
+
+# =========================
+# ОБРАБОТЧИК СООБЩЕНИЙ
+# =========================
 
 async def handle_message(message: Message, bot: Bot):
     global _bot_user_id
 
-    if not message.from_user:
-        return
-    if message.from_user.is_bot:
+    if not message.from_user or message.from_user.is_bot:
         return
     if _bot_user_id is not None and message.from_user.id == _bot_user_id:
         return
@@ -1267,14 +1529,37 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     action, arg = parse_command(text)
+    user_id = message.from_user.id
 
-    # Автоматический ответ на сообщения участников.
+    # Сохраняем обычные сообщения, но не команды Зундамона.
+    if action is None and text:
+        save_chat_message(message, text)
+    elif action is None:
+        if message.photo:
+            save_chat_message(message, "[Участник отправил фотографию]")
+        elif message.video:
+            save_chat_message(message, "[Участник отправил видео]")
+        elif message.sticker:
+            save_chat_message(
+                message,
+                f"[Стикер: {message.sticker.emoji or 'без эмодзи'}]"
+            )
+        elif message.voice:
+            save_chat_message(message, "[Голосовое сообщение]")
+        elif message.audio:
+            save_chat_message(message, "[Аудиофайл]")
+        elif message.document:
+            save_chat_message(message, "[Файл]")
+        elif message.location:
+            save_chat_message(message, "[Геолокация]")
+        elif message.contact:
+            save_chat_message(message, "[Контакт]")
+        elif message.poll:
+            save_chat_message(message, f"[Опрос: {message.poll.question}]")
+
+    # Автоматический ответ ИИ на обычные сообщения.
     if action is None:
-        speaker = (
-            message.from_user.full_name
-            or message.from_user.username
-            or "Участник"
-        )
+        speaker = message.from_user.full_name or message.from_user.username or "Участник"
 
         if text:
             prompt = text
@@ -1285,10 +1570,7 @@ async def handle_message(message: Message, bot: Bot):
         elif message.animation:
             prompt = "[Участник отправил GIF-анимацию]"
         elif message.sticker:
-            prompt = (
-                "[Участник отправил стикер. "
-                f"Эмодзи стикера: {message.sticker.emoji or 'нет'}]"
-            )
+            prompt = f"[Участник отправил стикер. Эмодзи: {message.sticker.emoji or 'нет'}]"
         elif message.voice:
             prompt = "[Участник отправил голосовое сообщение]"
         elif message.audio:
@@ -1307,23 +1589,13 @@ async def handle_message(message: Message, bot: Bot):
             prompt = "[Участник отправил сообщение]"
 
         await asyncio.sleep(random.uniform(0.8, 1.5))
-
-        answer = await get_gemini_answer(
-            message.chat.id,
-            prompt,
-            speaker
-        )
-
+        answer = await get_gemini_answer(message.chat.id, prompt, speaker)
         try:
             await message.reply(answer)
         except Exception:
-            logging.exception(
-                "Не удалось отправить автоответ в чат %s",
-                message.chat.id
-            )
+            logging.exception("Не удалось отправить автоответ в чат %s", message.chat.id)
         return
 
-    user_id = message.from_user.id
     ensure_user(user_id, message.from_user.username or "")
 
     # =========================
@@ -1337,23 +1609,28 @@ async def handle_message(message: Message, bot: Bot):
             "зунда работа — заработать монеты 💲\n"
             "зунда дейли — ежедневная награда 💲\n"
             "зунда топ — рейтинг богачей 💲\n"
-            "зунда арт — случайный арт с наградой 💚\n"
+            "зунда арт — случайный арт с наградой\n"
             "зунда арт [название] — арт без награды\n"
             "зунда песня [название] — песня\n"
             "зунда стикеры — список стикеров\n"
             "зунда [название стикера] — отправить стикер\n"
-            "зунда ии [вопрос] — поговорить с Зундой 💚\n"
-            "зунда новости [тема] — свежие новости без ссылок 📰\n"
-            "зунда погода [город] — погода в городе 🌤️\n"
-            "зунда кнб [камень/ножницы/бумага] — игра ✊\n"
-            "зунда угадай число — загадать число 🔢\n"
-            "зунда викторина — начать викторину 🧠\n"
+            "зунда ии [вопрос] — поговорить с Зундой\n"
+            "зунда новости [тема] — свежие новости\n"
+            "зунда погода [город] — погода в городе\n"
+            "зунда акинатор — начать Акинатора\n"
+            "зунда да / нет / не знаю — ответить Акинатору\n"
+            "зунда акинатор стоп — остановить Акинатора\n"
+            "зунда перескажи [YouTube-ссылка] — пересказать видео\n"
+            "зунда перескажи чат — пересказать переписку после твоего прошлого сообщения\n"
+            "зунда кнб [камень/ножницы/бумага] — игра\n"
+            "зунда угадай число — загадать число\n"
+            "зунда викторина — начать викторину\n"
             "зунда ответ [номер] — ответить на викторину\n"
             "зунда монетка — орёл или решка\n"
-            "зунда кубик — бросить игровой кубик 🎲\n"
-            "зунда шар ВОПРОС — ответ магического шара 🔮\n"
+            "зунда кубик — бросить игровой кубик\n"
+            "зунда шар ВОПРОС — ответ магического шара\n"
             "зунда выбор вариант 1 | вариант 2 — случайный выбор\n"
-            "зунда обнять / погладить — действие над сообщением участника\n"
+            "зунда обнять / погладить — действие над участником\n"
             "зунда забыть — очистить память ИИ этого чата (админ)\n"
             "зунда реп — повысить репутацию участнику\n"
             "зунда синк — скачать каталог с Яндекс Диска (админ)\n"
@@ -1368,20 +1645,52 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     # =========================
-    # ПОГОДА
+    # НОВЫЕ ФУНКЦИИ
+    # =========================
+
+    if action == "акинатор":
+        if arg.lower() in ("стоп", "stop", "отмена"):
+            _akinator_states.pop((message.chat.id, user_id), None)
+            await message.reply("💚 Игра Акинатор остановлена, нанода 🫛")
+        elif arg.lower() in ("да", "нет", "не знаю", "незнаю", "скорее да", "скорее нет"):
+            await akinator_answer(message, arg)
+        else:
+            await start_akinator(message)
+        return
+
+    if action in ("да", "нет", "не знаю", "незнаю", "скорее"):
+        answer = action
+        if action == "скорее":
+            answer = arg.lower()
+        await akinator_answer(message, answer)
+        return
+
+    if action in ("перескажи", "пересказ", "summary"):
+        if arg.lower() in ("чат", "переписку", "сообщения"):
+            await summarize_chat(message)
+            return
+
+        if not arg:
+            await message.reply(
+                "❗ Пришли ссылку на YouTube: зунда перескажи https://youtu.be/...",
+                disable_web_page_preview=True
+            )
+            return
+
+        await message.reply("🎬 Получаю субтитры и готовлю пересказ, нанода 🫛")
+        result = await summarize_video_url(arg)
+        await message.reply(result, disable_web_page_preview=True)
+        return
+
+    # =========================
+    # ПОГОДА И НОВОСТИ
     # =========================
     if action in ("погода", "weather"):
         await message.reply(await get_weather(arg))
         return
 
-    # =========================
-    # НОВОСТИ
-    # =========================
     if action in ("новости", "news"):
-        await message.reply(
-            await get_news(arg),
-            disable_web_page_preview=True
-        )
+        await message.reply(await get_news(arg), disable_web_page_preview=True)
         return
 
     # =========================
@@ -1441,49 +1750,33 @@ async def handle_message(message: Message, bot: Bot):
 
     if action in ("работа", "ворк"):
         amount = random.randint(10, 40)
-        db_execute(
-            "UPDATE users SET coins=coins+? WHERE user_id=?",
-            (amount, user_id)
-        )
+        db_execute("UPDATE users SET coins=coins+? WHERE user_id=?", (amount, user_id))
         db_commit()
         await message.reply(f"✅ Ты поработал и получил +{amount} 💲, нанода 🫛")
         return
 
     if action in ("дейли", "daily"):
         today = date.today().isoformat()
-        row = db_fetchone(
-            "SELECT last_daily FROM users WHERE user_id=?",
-            (user_id,)
-        )
-
+        row = db_fetchone("SELECT last_daily FROM users WHERE user_id=?", (user_id,))
         if row and row["last_daily"] == today:
             await message.reply("❗ Сегодня награда уже взята, приходи завтра, нанода 🫛")
             return
 
         amount = 50
-        db_execute("""
-            UPDATE users SET coins=coins+?, last_daily=?
-            WHERE user_id=?
-        """, (amount, today, user_id))
+        db_execute(
+            "UPDATE users SET coins=coins+?, last_daily=? WHERE user_id=?",
+            (amount, today, user_id)
+        )
         db_commit()
         await message.reply(f"🎉 Ежедневная награда: +{amount} 💲, нанода 🫛")
         return
 
     if action in ("топ", "топмонет"):
-        rows = db_fetchall("""
-            SELECT username, user_id, coins FROM users
-            ORDER BY coins DESC LIMIT 10
-        """)
+        rows = db_fetchall("SELECT username, user_id, coins FROM users ORDER BY coins DESC LIMIT 10")
         lines = ["💲 Топ богачей 🫛"]
-
         for i, row in enumerate(rows, 1):
-            name = (
-                "@" + row["username"]
-                if row["username"]
-                else f"ID {row['user_id']}"
-            )
+            name = "@" + row["username"] if row["username"] else f"ID {row['user_id']}"
             lines.append(f"{i}. {name} — {row['coins']} 💲")
-
         await message.reply(zunda_text("\n".join(lines)))
         return
 
@@ -1498,11 +1791,10 @@ async def handle_message(message: Message, bot: Bot):
         if not arg:
             await message.reply("❗ Задай вопрос магическому шару, нанода 🫛")
             return
-
         answer = random.choice([
             "💚 Определённо да, нанода 🫛",
             "✅ Похоже, что да, нанода 🫛",
-            "🔮 Звёзды говорят: возможно, нанода",
+            "Звёзды говорят: возможно, нанода",
             "🤔 Пока не могу сказать, нанода 🫛",
             "❗ Скорее нет, нанода 🫛",
             "💚 Лучше спросить позже, нанода 🫛",
@@ -1511,18 +1803,12 @@ async def handle_message(message: Message, bot: Bot):
         return
 
     if action == "выбор":
-        options = [
-            part.strip()
-            for part in arg.split("|")
-            if part.strip()
-        ]
+        options = [part.strip() for part in arg.split("|") if part.strip()]
         if len(options) < 2:
             await message.reply(
-                "❗ Напиши варианты через вертикальную черту: "
-                "зунда выбор чай | кофе 🫛"
+                "❗ Напиши варианты через вертикальную черту: зунда выбор чай | кофе 🫛"
             )
             return
-
         await message.reply(
             zunda_text(f"💚 Зундамон выбирает: {random.choice(options)}, нанода 🫛")
         )
@@ -1531,19 +1817,15 @@ async def handle_message(message: Message, bot: Bot):
     if action in ("обнять", "погладить"):
         target = message.reply_to_message
         if target and target.from_user:
-            target_name = (
-                target.from_user.full_name
-                or target.from_user.username
-                or "тебя"
-            )
+            target_name = target.from_user.full_name or target.from_user.username or "тебя"
         else:
             target_name = "всех в чате"
 
-        if action == "обнять":
-            response = f"🫂 Зундамон крепко обнимает {target_name}, нанода 💚"
-        else:
-            response = f"🐾 Зундамон нежно гладит {target_name}, нанода 💚"
-
+        response = (
+            f"🫂 Зундамон крепко обнимает {target_name}, нанода 💚"
+            if action == "обнять"
+            else f"🐾 Зундамон нежно гладит {target_name}, нанода 💚"
+        )
         await message.reply(zunda_text(response))
         return
 
@@ -1554,7 +1836,6 @@ async def handle_message(message: Message, bot: Bot):
         if not is_admin(user_id):
             await message.reply("❗ Очищать общую память чата может только администратор, нанода 🫛")
             return
-
         db_execute("DELETE FROM ai_chat_history WHERE chat_id=?", (message.chat.id,))
         db_commit()
         await message.reply("🧹 Общая память ИИ этого чата очищена, нанода 💚")
@@ -1576,11 +1857,7 @@ async def handle_message(message: Message, bot: Bot):
         if not arg:
             await message.reply("❗ Напиши вопрос после команды: зунда ии привет 🫛")
         else:
-            speaker = (
-                message.from_user.full_name
-                or message.from_user.username
-                or "Участник"
-            )
+            speaker = message.from_user.full_name or message.from_user.username or "Участник"
             answer = await get_gemini_answer(message.chat.id, arg, speaker)
             await message.reply(answer)
         return
@@ -1604,11 +1881,10 @@ async def handle_message(message: Message, bot: Bot):
     # СТИКЕРЫ
     # =========================
     if action == "стикеры":
-        rows = db_fetchall("""
-            SELECT key FROM bot_settings
-            WHERE key LIKE ? ORDER BY key
-        """, ("sticker:%",))
-
+        rows = db_fetchall(
+            "SELECT key FROM bot_settings WHERE key LIKE ? ORDER BY key",
+            ("sticker:%",)
+        )
         names = [row["key"].split(":", 1)[1] for row in rows]
         body = "\n".join(names) if names else "Пока нет, нанода 🫛"
         await message.reply(zunda_text(f"💚 Сохранённые стикеры:\n{body}"))
@@ -1632,17 +1908,15 @@ async def handle_message(message: Message, bot: Bot):
         await archive_message_to_channel(bot, reply, f"sticker:{sticker_name}")
         saved = await save_catalog_to_disk()
         disk_note = " и на Яндекс Диск" if saved else ""
-
-        await message.reply(
-            zunda_text(f"✅ Стикер «{arg}» сохранён{disk_note}, нанода 🫛")
-        )
+        await message.reply(zunda_text(
+            f"✅ Стикер «{arg}» сохранён{disk_note}, нанода 🫛"
+        ))
         return
 
     if action == "удалить" and arg.lower().startswith("стикер "):
         if not is_admin(user_id):
             await message.reply("❗ Эта команда только для админов, нанода 🫛")
             return
-
         name = arg.split(maxsplit=1)[1].strip().lower()
         db_execute("DELETE FROM bot_settings WHERE key=?", ("sticker:" + name,))
         db_commit()
@@ -1702,15 +1976,12 @@ async def handle_message(message: Message, bot: Bot):
             )
             return
 
-        archive_msg_id = await archive_message_to_channel(
-            bot, source_msg, f"{kind}:{name}"
-        )
+        archive_msg_id = await archive_message_to_channel(bot, source_msg, f"{kind}:{name}")
 
         if USE_POSTGRES:
             db_execute("""
                 INSERT INTO media(
-                    kind, name, file_id, owner_id,
-                    rarity, reward, archive_message_id
+                    kind, name, file_id, owner_id, rarity, reward, archive_message_id
                 )
                 VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(kind, name) DO UPDATE SET
@@ -1722,15 +1993,11 @@ async def handle_message(message: Message, bot: Bot):
                         WHEN EXCLUDED.archive_message_id != 0
                         THEN EXCLUDED.archive_message_id
                         ELSE media.archive_message_id END
-            """, (
-                kind, name, file_id, user_id,
-                rarity, reward, archive_msg_id
-            ))
+            """, (kind, name, file_id, user_id, rarity, reward, archive_msg_id))
         else:
             db_execute("""
                 INSERT INTO media(
-                    kind, name, file_id, owner_id,
-                    rarity, reward, archive_message_id
+                    kind, name, file_id, owner_id, rarity, reward, archive_message_id
                 )
                 VALUES(?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(kind, name) DO UPDATE SET
@@ -1742,14 +2009,10 @@ async def handle_message(message: Message, bot: Bot):
                         WHEN excluded.archive_message_id != 0
                         THEN excluded.archive_message_id
                         ELSE media.archive_message_id END
-            """, (
-                kind, name, file_id, user_id,
-                rarity, reward, archive_msg_id
-            ))
+            """, (kind, name, file_id, user_id, rarity, reward, archive_msg_id))
 
         db_commit()
         saved = await save_catalog_to_disk()
-
         cloud_note = " и на Яндекс Диск" if saved else ""
         if archive_msg_id:
             cloud_note += " + архив в ТГ"
