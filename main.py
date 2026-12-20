@@ -1,4 +1,3 @@
-
 import asyncio
 import json
 import logging
@@ -6,11 +5,13 @@ import os
 import random
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
 from datetime import date
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher
 from aiogram.types import Message
 from aiogram.utils.backoff import BackoffConfig
 
@@ -62,8 +63,8 @@ def is_admin(user_id: int) -> bool:
 
 def zunda_text(text: str) -> str:
     cleaned = re.sub(r"(?<!\.)\.(?=\s|$|\n)", "", text)
-    lines = [line.rstrip() for line in cleaned.splitlines()]
-    return "\n".join(lines).strip()
+    cleaned = re.sub(r"\n[ \t]*\n(?:[ \t]*\n)+", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 RARITIES = {
@@ -882,21 +883,13 @@ def schedule_disk_sync():
 
 
 async def is_storage_channel_valid(bot: Bot) -> bool:
-    global _bot_user_id
-
     if not STORAGE_CHANNEL_ID:
         return False
 
-    if _bot_user_id is None:
-        me = await bot.get_me()
-        _bot_user_id = me.id
-
     # ID Telegram-каналов обычно отрицательные.
-    # Положительный ID не является ID канала.
     if STORAGE_CHANNEL_ID > 0:
         logging.warning(
-            "STORAGE_CHANNEL_ID=%s некорректен — "
-            "архивирование в канал пропущено",
+            "STORAGE_CHANNEL_ID=%s некорректен",
             STORAGE_CHANNEL_ID
         )
         return False
@@ -972,7 +965,6 @@ def add_ai_chat_message(
         (chat_id, role, content)
     )
 
-    # Храним не более 100 последних сообщений на чат.
     db_execute(
         """
         DELETE FROM ai_chat_history
@@ -1042,19 +1034,19 @@ async def get_gemini_answer(
                 "role": "system",
                 "content": (
                     "Ты Зундамон — бодрый, дружелюбный дух-горошек "
-                    "из эдамаме 🫛 "
-                    "Ты общаешься в общем групповом чате и помнишь "
-                    "сообщения участников, которые есть в переданном "
-                    "контексте. Учитывай, кто что сказал, не приписывай "
-                    "одному участнику слова другого, отвечай естественно "
-                    "и по теме. "
-                    "Отвечай по-русски от лица Зундамона, естественно "
-                    "вставляй «нанода» и эмодзи "
+                    "из эдамаме 🫛. "
+                    "Ты общаешься в общем групповом чате и отвечаешь "
+                    "на сообщения участников. "
+                    "Учитывай историю разговора, помни, кто что сказал, "
+                    "не приписывай одному участнику слова другого. "
+                    "Отвечай естественно, дружелюбно и по теме. "
+                    "Отвечай по-русски от лица Зундамона. "
+                    "Естественно вставляй «нанода» и эмодзи "
                     "💚✅🎉😎⚡🔥🌟✨🫛 по смыслу. "
                     "Пиши коротко: обычно 1–3 предложения. "
-                    "Не делай большие пустые промежутки между фразами, "
-                    "не повторяй одну мысль. "
-                    "Подробно объясняй только если собеседник сам попросил. "
+                    "Не делай большие пустые промежутки между фразами. "
+                    "Не повторяй одну мысль. "
+                    "Подробно объясняй только если собеседник попросил. "
                     "Не ставь точки в конце предложений и строк."
                 )
             }]
@@ -1144,6 +1136,88 @@ async def get_gemini_answer(
                 "❗ Не удалось связаться с ИИ, "
                 "попробуй позже, нанода 🫛"
             )
+
+
+# =========================
+# НОВОСТИ
+# =========================
+
+async def get_news(topic: str = "") -> str:
+    if not topic:
+        topic = "главные новости"
+
+    url = (
+        "https://news.google.com/rss/search?q="
+        + quote(topic)
+        + "&hl=ru&gl=RU&ceid=RU:ru"
+    )
+
+    timeout = aiohttp.ClientTimeout(total=15)
+
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 ZundamonBot/1.0"
+                }
+            ) as response:
+
+                if response.status != 200:
+                    return (
+                        "❗ Не получилось получить новости, "
+                        "попробуй немного позже, нанода 🫛"
+                    )
+
+                xml_data = await response.text()
+
+        root = ET.fromstring(xml_data)
+        items = root.findall(".//item")
+
+        if not items:
+            return (
+                "❗ По этой теме пока не нашлось новостей, нанода 🫛"
+            )
+
+        lines = [
+            f"📰 Свежие новости: {topic}",
+            ""
+        ]
+
+        for item in items[:6]:
+            title = item.findtext("title", default="Без заголовка")
+            link = item.findtext("link", default="")
+            pub_date = item.findtext("pubDate", default="")
+
+            title = title.strip()
+
+            lines.append(f"🌟 {title}")
+
+            if pub_date:
+                lines.append(f"🕒 {pub_date}")
+
+            if link:
+                lines.append(link.strip())
+
+            lines.append("")
+
+        lines.append("💚 Новости найдены, нанода 🫛")
+
+        return zunda_text("\n".join(lines))
+
+    except asyncio.TimeoutError:
+        return (
+            "❗ Сервис новостей долго отвечает, "
+            "попробуй позже, нанода 🫛"
+        )
+
+    except Exception:
+        logging.exception("Ошибка получения новостей")
+
+        return (
+            "❗ Не удалось загрузить новости, "
+            "попробуй немного позже, нанода 🫛"
+        )
 
 
 async def send_media(
@@ -1257,30 +1331,93 @@ async def send_media(
 
 
 async def handle_message(message: Message, bot: Bot):
+    global _bot_user_id
+
+    # Игнорируем сообщения без отправителя.
     if not message.from_user:
         return
 
-    text = message.text or message.caption or ""
+    # Не отвечаем самой себе.
+    if message.from_user.is_bot:
+        return
+
+    if _bot_user_id is not None and message.from_user.id == _bot_user_id:
+        return
+
+    raw_text = message.text or message.caption or ""
+    text = raw_text.strip()
+
+    # Не отвечаем на команды других ботов и Telegram-команды.
+    if text.startswith("/"):
+        return
+
     action, arg = parse_command(text)
 
+    # =========================
+    # АВТООТВЕТ НА СООБЩЕНИЯ
+    # =========================
+
     if action is None:
-        # Сохраняем обычные сообщения всех участников,
-        # чтобы ИИ видел общий разговор.
-        if text.strip() and not text.lstrip().startswith("/"):
-            speaker = (
-                message.from_user.full_name
-                or message.from_user.username
-                or "Участник"
+        speaker = (
+            message.from_user.full_name
+            or message.from_user.username
+            or "Участник"
+        )
+
+        # Определяем содержимое сообщения, даже если в нём нет текста.
+        if text:
+            prompt = text
+        elif message.photo:
+            prompt = "[Участник отправил фотографию]"
+        elif message.video:
+            prompt = "[Участник отправил видео]"
+        elif message.animation:
+            prompt = "[Участник отправил GIF-анимацию]"
+        elif message.sticker:
+            prompt = (
+                "[Участник отправил стикер. "
+                f"Эмодзи стикера: {message.sticker.emoji or 'нет'}]"
             )
+        elif message.voice:
+            prompt = "[Участник отправил голосовое сообщение]"
+        elif message.audio:
+            prompt = "[Участник отправил аудиофайл]"
+        elif message.document:
+            prompt = "[Участник отправил файл]"
+        elif message.video_note:
+            prompt = "[Участник отправил видеосообщение]"
+        elif message.location:
+            prompt = "[Участник отправил геолокацию]"
+        elif message.contact:
+            prompt = "[Участник отправил контакт]"
+        elif message.poll:
+            prompt = (
+                "[Участник создал опрос: "
+                f"{message.poll.question}]"
+            )
+        else:
+            prompt = "[Участник отправил сообщение]"
 
-            lock = get_ai_chat_lock(message.chat.id)
+        # Небольшая задержка перед ответом.
+        await asyncio.sleep(random.uniform(0.8, 1.5))
 
-            async with lock:
-                add_ai_chat_message(
-                    message.chat.id,
-                    "user",
-                    f"{speaker}: {text.strip()}"
-                )
+        # Повторно проверяем отправителя перед ответом.
+        if message.from_user.is_bot:
+            return
+
+        answer = await get_gemini_answer(
+            message.chat.id,
+            prompt,
+            speaker
+        )
+
+        try:
+            await message.reply(answer)
+        except Exception:
+            logging.exception(
+                "Не удалось отправить автоответ в чат %s",
+                message.chat.id
+            )
 
         return
 
@@ -1306,6 +1443,8 @@ async def handle_message(message: Message, bot: Bot):
                 "зунда стикеры — список стикеров\n"
                 "зунда [название стикера] — отправить стикер\n"
                 "зунда ии [вопрос] — поболтать с Зундамоном 💚\n"
+                "зунда новости — свежие новости 📰\n"
+                "зунда новости [тема] — новости по теме 📰\n"
                 "зунда монетка — орёл или решка\n"
                 "зунда кубик — бросить игровой кубик 🎲\n"
                 "зунда шар ВОПРОС — ответ магического шара 🔮\n"
@@ -1607,6 +1746,12 @@ async def handle_message(message: Message, bot: Bot):
 
             await message.reply(answer)
 
+        return
+
+    # Новости
+    if action in ("новости", "news"):
+        news = await get_news(arg)
+        await message.reply(news, disable_web_page_preview=True)
         return
 
     if action == "стоп":
@@ -2135,9 +2280,9 @@ async def main():
 
     dp = Dispatcher()
 
+    # Регистрируем обработчик для всех типов сообщений.
     dp.message.register(
-        handle_message,
-        F.text | F.caption
+        handle_message
     )
 
     try:
