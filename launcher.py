@@ -77,7 +77,7 @@ def main():
             print("Starting Zunda bot...", flush=True)
 
             bot_process = subprocess.Popen(
-                [sys.executable, "-u", "main.py"]
+                [[sys.executable, "-u", "web.py"]
             )
 
             started = time.monotonic()
