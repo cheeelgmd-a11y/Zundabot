@@ -177,7 +177,7 @@ def db_fetchall(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
             raise
     conn = _get_sqlite_conn()
     rows = conn.execute(sql, params).fetchall()
-    return [dict(r) for r in rows]
+    return [dict(row) for row in rows]
 
 
 def db_commit():
@@ -763,14 +763,25 @@ async def handle_message(message: Message, bot: Bot):
         return
     text = message.text or message.caption or ""
     action, arg = parse_command(text)
+
+    # Изменено: отвечаем на обычные сообщения, а не только сохраняем их в память
     if action is None:
-        # Сохраняем обычные сообщения всех участников, чтобы ИИ видел общий разговор.
-        # Команды и пустые сообщения в контекст не попадают.
-        if text.strip() and not text.lstrip().startswith("/"):
-            speaker = message.from_user.full_name or message.from_user.username or "Участник"
-            lock = get_ai_chat_lock(message.chat.id)
-            async with lock:
-                add_ai_chat_message(message.chat.id, "user", f"{speaker}: {text.strip()}")
+        if (
+            text.strip()
+            and not text.lstrip().startswith("/")
+            and not message.from_user.is_bot
+        ):
+            speaker = (
+                message.from_user.full_name
+                or message.from_user.username
+                or "Участник"
+            )
+            answer = await get_gemini_answer(
+                message.chat.id,
+                text.strip(),
+                speaker
+            )
+            await message.reply(answer)
         return
 
     user_id = message.from_user.id
