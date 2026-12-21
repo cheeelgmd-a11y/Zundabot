@@ -23,6 +23,9 @@ logging.basicConfig(level=logging.INFO)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()
+AI_PRIMARY = os.getenv("AI_PRIMARY", "groq").strip().lower()
 DATABASE = os.getenv("DATABASE_PATH", "zundamon.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 
@@ -1392,11 +1395,8 @@ async def get_gemini_answer(
     speaker_name: str
 ) -> str:
 
-    if not GEMINI_API_KEY:
-        return zunda_text(
-            "❗ ИИ пока не настроен, добавь GEMINI_API_KEY "
-            "в Render, нанода 🫛"
-        )
+    if not GEMINI_API_KEY and not GROQ_API_KEY:
+        return zunda_text("❗ Добавь GROQ_API_KEY или GEMINI_API_KEY в Render, нанода 🫛")
 
     async with get_ai_chat_lock(chat_id):
         try:
@@ -1436,20 +1436,32 @@ async def get_gemini_answer(
 
             messages.extend(history)
 
-            async with AsyncOpenAI(
-                api_key=GEMINI_API_KEY,
-                base_url=(
-                    "https://generativelanguage.googleapis.com"
-                    "/v1beta/openai/"
-                ),
-                timeout=45.0,
-                max_retries=2
-            ) as client:
-
-                response = await client.chat.completions.create(
-                    model=GEMINI_MODEL,
-                    messages=messages
-                )
+            # При ошибке основного провайдера пробуем резервного.
+            providers = []
+            if GROQ_API_KEY:
+                providers.append(("Groq", GROQ_API_KEY, "https://api.groq.com/openai/v1", GROQ_MODEL))
+            if GEMINI_API_KEY:
+                providers.append(("Gemini", GEMINI_API_KEY, "https://generativelanguage.googleapis.com/v1beta/openai/", GEMINI_MODEL))
+            if AI_PRIMARY == "gemini":
+                providers.reverse()
+            response = None
+            for provider, key, base_url, model in providers:
+                try:
+                    async with AsyncOpenAI(api_key=key, base_url=base_url,
+                                           timeout=35.0, max_retries=0) as client:
+                        candidate = await client.chat.completions.create(
+                            model=model, messages=messages
+                        )
+                    if candidate.choices and candidate.choices[0].message.content:
+                        response = candidate
+                        logging.info("AI response from %s (%s)", provider, model)
+                        break
+                    logging.warning("Empty AI response from %s", provider)
+                except Exception as exc:
+                    logging.warning("AI provider %s failed: %s (status=%s)",
+                                    provider, type(exc).__name__, getattr(exc, "status_code", None))
+            if response is None:
+                return "❗ Оба доступных ИИ сейчас не отвечают, попробуй позже, нанода 🫛"
 
             raw = (
                 response.choices[0].message.content
