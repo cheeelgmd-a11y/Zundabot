@@ -1739,42 +1739,39 @@ async def get_weather(city: str) -> str:
 # =========================
 
 async def send_youtube_song(message: Message, query: str):
-    """Поиск и отправка аудио из доступного видео YouTube."""
-
-    query = query.strip()
-
+    """Ищет песню, использует кэш Telegram и доступные источники."""
+    query = query.strip()[:200]
     if not query:
-        await message.reply(
-            "Напиши: зунда ютуб песня исполнитель 🫛"
-        )
+        await message.reply("Напиши: зунда песня название исполнитель 🫛")
         return
 
-    # Для ссылок разрешаем только YouTube.
-    if "://" in query:
-        video_id = extract_youtube_video_id(query)
-
-        if not video_id or not re.fullmatch(
-            r"[A-Za-z0-9_-]{11}", video_id
-        ):
-            await message.reply(
-                "Нужна корректная ссылка на видео YouTube 🫛"
-            )
+    # Ключи не пересекаются с настройками стикеров и каталогом.
+    import hashlib
+    normalized = " ".join(query.casefold().split())
+    key = "music_cache:" + hashlib.sha256(normalized.encode()).hexdigest()
+    cached = get_setting(key)
+    if cached:
+        try:
+            data = json.loads(cached)
+            await message.reply_audio(data["file_id"], title=data["title"])
             return
+        except Exception:
+            logging.warning("Не удалось отправить музыку из кэша")
 
-        target = "https://www.youtube.com/watch?v=" + video_id
-
-    else:
-        target = "ytsearch1:" + query[:200]
-
-    status = await message.reply(
-        "🎵 Ищу песню на YouTube, нанода"
-    )
-
+    status = await message.reply("🎵 Ищу песню, нанода")
     try:
-        # Загрузка и конвертация выполняются в отдельном потоке.
+        # Ссылки принимаем только с YouTube.
+        if "://" in query:
+            video_id = extract_youtube_video_id(query)
+            if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+                await message.reply("Нужна корректная ссылка на YouTube 🫛")
+                return
+            target = "https://www.youtube.com/watch?v=" + video_id
+        else:
+            target = "ytsearch1:" + query
+
         def download_audio(folder: str):
             from yt_dlp import YoutubeDL
-
             options = {
                 "format": "bestaudio/best",
                 "outtmpl": str(Path(folder) / "%(id)s.%(ext)s"),
@@ -1782,87 +1779,91 @@ async def send_youtube_song(message: Message, query: str):
                 "quiet": True,
                 "no_warnings": True,
                 "socket_timeout": 20,
-                "retries": 2,
+                "retries": 1,
                 "match_filter": lambda info, **kwargs: (
                     "Слишком длинная запись"
-                    if (info.get("duration") or 0) > 1200
-                    else None
+                    if (info.get("duration") or 0) > 1200 else None
                 ),
-                "ffmpeg_location": (
-                    __import__("imageio_ffmpeg").get_ffmpeg_exe()
-                ),
+                "ffmpeg_location": __import__("imageio_ffmpeg").get_ffmpeg_exe(),
                 "postprocessors": [{
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
                     "preferredquality": "192",
                 }],
             }
-
+            # Необязательный файл cookies в Render Secret Files.
+            cookiefile = os.getenv("YOUTUBE_COOKIES_PATH", "").strip()
+            if cookiefile and Path(cookiefile).is_file():
+                options["cookiefile"] = cookiefile
             with YoutubeDL(options) as ydl:
                 info = ydl.extract_info(target, download=True)
-
                 if info and info.get("entries"):
-                    info = next(
-                        (entry for entry in info["entries"] if entry),
-                        None
-                    )
-
+                    info = next((e for e in info["entries"] if e), None)
                 if not info:
-                    raise RuntimeError(
-                        "Песня не найдена или недоступна"
-                    )
-
+                    raise RuntimeError("Песня не найдена")
                 path = Path(folder) / (str(info["id"]) + ".mp3")
-
                 if not path.is_file():
-                    raise RuntimeError(
-                        "Не удалось получить аудиофайл"
-                    )
+                    raise RuntimeError("Аудиофайл не получен")
+                return str(path), str(info.get("title") or "Песня")[:180]
 
-                return (
-                    str(path),
-                    str(info.get("title") or "Песня")[:180]
+        try:
+            with tempfile.TemporaryDirectory(prefix="zunda_music_") as folder:
+                path, title = await asyncio.to_thread(download_audio, folder)
+                if os.path.getsize(path) > 49 * 1024 * 1024:
+                    raise RuntimeError("Файл слишком большой")
+                sent = await message.reply_audio(
+                    FSInputFile(path, filename="zunda_song.mp3"),
+                    title=title, caption="🎵 " + title + " — нанода"
                 )
+                if sent.audio:
+                    set_setting(key, json.dumps({
+                        "file_id": sent.audio.file_id, "title": title
+                    }, ensure_ascii=False))
+                return
+        except Exception:
+            logging.exception("Не удалось получить аудио с YouTube")
 
-        with tempfile.TemporaryDirectory(
-            prefix="zunda_music_"
-        ) as folder:
+        # Резерв: официальное превью iTunes, не полная песня.
+        if "://" not in query:
+            try:
+                timeout = aiohttp.ClientTimeout(total=25)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(
+                        "https://itunes.apple.com/search",
+                        params={"term": query, "entity": "song", "limit": 5}
+                    ) as response:
+                        response.raise_for_status()
+                        results = (await response.json()).get("results") or []
+                    track = next((r for r in results if r.get("previewUrl")), None)
+                    if track:
+                        async with session.get(track["previewUrl"]) as response:
+                            response.raise_for_status()
+                            audio = await response.read()
+                        if len(audio) > 5 * 1024 * 1024:
+                            raise RuntimeError("Превью слишком большое")
+                        from aiogram.types import BufferedInputFile
+                        title = str(track.get("trackName") or "Песня")[:120]
+                        artist = str(track.get("artistName") or "")[:100]
+                        await message.reply_audio(
+                            BufferedInputFile(audio, filename="preview.m4a"),
+                            title=title, performer=artist,
+                            caption="🎵 Превью песни, не полная версия"
+                        )
+                        return
+            except Exception:
+                logging.exception("Ошибка резервного поиска iTunes")
 
-            path, title = await asyncio.to_thread(
-                download_audio,
-                folder
-            )
-
-            if os.path.getsize(path) > 49 * 1024 * 1024:
-                raise RuntimeError(
-                    "Аудиофайл слишком большой для Telegram"
-                )
-
-            await message.reply_audio(
-                FSInputFile(path, filename="zunda_song.mp3"),
-                title=title,
-                caption="🎵 " + title + " — нанода"
-            )
-
-    except ImportError:
         await message.reply(
-            "Нужны пакеты yt-dlp и imageio-ffmpeg "
-            "в requirements.txt, нанода"
+            "❗ Не удалось получить аудио: источник недоступен. "
+            "Попробуй другую песню или добавь свой аудиофайл в каталог 🫛"
         )
-
-    except Exception:
-        logging.exception("Ошибка загрузки аудио с YouTube")
-
-        await message.reply(
-            "Не получилось получить песню. Возможно, видео недоступно "
-            "или на сервере не установлен FFmpeg, нанода 🫛"
-        )
-
     finally:
         try:
             await status.delete()
         except Exception:
             pass
+
+
 async def send_media(
     bot: Bot,
     message: Message,
